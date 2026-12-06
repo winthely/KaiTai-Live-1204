@@ -6,6 +6,7 @@ import hmac
 import json
 import logging
 import os
+import re
 import secrets
 import sqlite3
 import threading
@@ -39,6 +40,9 @@ class WatchService:
         if not all((api_key, api_secret, ws_url)):
             raise ValueError('LIVEKIT_API_KEY, LIVEKIT_API_SECRET and LIVEKIT_URL are required')
         self.api_key, self.api_secret, self.ws_url = api_key, api_secret, ws_url
+        self.main_room_prefix = os.environ.get('WATCH_MAIN_ROOM_PREFIX', '')
+        if not re.fullmatch(r'[A-Za-z0-9_-]{0,32}', self.main_room_prefix):
+            raise ValueError('invalid WATCH_MAIN_ROOM_PREFIX')
         self.share_token_ttl = int(os.environ.get('WATCH_SHARE_TOKEN_TTL_SECONDS', str(SHARE_TOKEN_TTL)))
         if not 30 <= self.share_token_ttl <= 3600:
             raise ValueError('WATCH_SHARE_TOKEN_TTL_SECONDS must be between 30 and 3600')
@@ -411,7 +415,7 @@ class WatchService:
 
     def token(self, code, identity, host):
         now = int(time.time())
-        video = {'roomJoin': True, 'room': code, 'canPublish': True,
+        video = {'roomJoin': True, 'room': self.main_room_prefix + code, 'canPublish': True,
                  'canSubscribe': True, 'canPublishData': True}
         video['canPublishSources'] = ['microphone', 'camera']
         header = b64(json.dumps({'alg': 'HS256', 'typ': 'JWT'}, separators=(',', ':')).encode())
@@ -502,7 +506,8 @@ class WatchService:
             valid_invite = isinstance(invite, str) and bool(invite) and hmac.compare_digest(room['invite_hash'], digest(invite))
             valid_password = isinstance(password, str) and bool(password) and bool(room['password_hash']) and hmac.compare_digest(
                 room['password_hash'], self.password_digest(password, room['salt']))
-            if not (valid_invite or valid_password):
+            valid_open_room = not room['password_hash'] and isinstance(invite, str) and not invite and isinstance(password, str) and not password
+            if not (valid_invite or valid_password or valid_open_room):
                 raise Error(403, '邀请链接无效或房间密码错误')
             identity = name.strip() + '·' + secrets.token_hex(3)
             return self.info(room, identity, False, invite if valid_invite else '')
@@ -534,6 +539,7 @@ class WatchService:
 
 
 def serve(service, host='127.0.0.1', port=7882, allowed_origins=()):
+    allow_loopback_origins = os.environ.get('WATCH_ALLOW_LOOPBACK_ORIGINS') == '1'
     class Handler(BaseHTTPRequestHandler):
         def log_message(self, fmt, *args):
             pass  # Request URLs may contain credentials; never log them.
@@ -545,7 +551,17 @@ def serve(service, host='127.0.0.1', port=7882, allowed_origins=()):
             self.send_header('Cache-Control', 'no-store')
             self.send_header('Content-Length', str(len(raw)))
             origin = self.headers.get('Origin')
-            if origin and origin in allowed_origins:
+            loopback_origin = False
+            if origin and allow_loopback_origins:
+                try:
+                    parsed_origin = urlsplit(origin)
+                    loopback_origin = (parsed_origin.scheme == 'http' and parsed_origin.hostname == '127.0.0.1'
+                                       and parsed_origin.port is not None and not parsed_origin.username
+                                       and not parsed_origin.password and not parsed_origin.path
+                                       and not parsed_origin.query and not parsed_origin.fragment)
+                except ValueError:
+                    loopback_origin = False
+            if origin and (origin in allowed_origins or loopback_origin):
                 self.send_header('Access-Control-Allow-Origin', origin)
                 self.send_header('Vary', 'Origin')
                 self.send_header('Access-Control-Allow-Headers', 'Content-Type, Authorization')

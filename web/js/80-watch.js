@@ -1041,9 +1041,6 @@ async function watchCreateOrJoin(path) {
       // 邀请链接携带的密钥：校验+加密用；手输房间码没有它也能进（兼容兜底）
       const u = new URLSearchParams(location.search);
       body.key = u.get('key') || '';
-      if (window.KAITAI_WATCH_SERVICE && window.KAITAI_WATCH_SERVICE.enabled && !body.key && !body.password) {
-        throw new Error('手动输入房间码需要房间密码；若房主未设置密码，请使用房主的邀请链接加入');
-      }
     }
     const info = await watchApi('/api' + path, body);
     info.e2ee = !!body.e2ee;

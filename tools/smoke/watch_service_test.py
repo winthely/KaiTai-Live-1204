@@ -6,6 +6,7 @@ import json
 import os
 import threading
 import unittest
+from unittest.mock import patch
 import urllib.error
 import urllib.request
 
@@ -58,6 +59,48 @@ class WatchServiceTests(unittest.TestCase):
         resumed = self.svc.handle('/api/resume', {'code': self.code, 'hostKey': self.host, 'key': new})
         self.assertTrue(resumed['isHost'])
 
+    def test_unprotected_room_accepts_code_and_invitation(self):
+        room = self.svc.handle('/api/create', {'name': '房主'})
+        by_code = self.svc.handle('/api/join', {'code': room['code'], 'name': '成员'})
+        by_invite = self.svc.handle('/api/join', {'code': room['code'], 'name': '成员', 'key': room['key']})
+        for member in (by_code, by_invite):
+            self.assertFalse(member['isHost'])
+            self.assertNotIn('hostKey', member)
+            self.assertEqual(self.claims(member['token'])['video']['canPublishSources'], ['microphone', 'camera'])
+        with self.assertRaises(module.Error):
+            self.svc.handle('/api/join', {'code': room['code'], 'key': 'invalid'})
+        with self.assertRaises(module.Error):
+            self.svc.handle('/api/join', {'code': room['code'], 'password': 'unexpected'})
+
+    def test_main_room_namespace_isolated_from_legacy(self):
+        with patch.dict(os.environ, {'WATCH_MAIN_ROOM_PREFIX': 'v2-'}, clear=False):
+            isolated = module.WatchService(':memory:', 'test-key', 'test-secret', 'ws://127.0.0.1:7880')
+        room = isolated.handle('/api/create', {'name': 'host'})
+        guest = isolated.handle('/api/join', {'code': room['code'], 'name': 'guest'})
+        self.assertEqual(self.claims(room['token'])['video']['room'], 'v2-' + room['code'])
+        self.assertEqual(self.claims(guest['token'])['video']['room'], 'v2-' + room['code'])
+        with patch.dict(os.environ, {'WATCH_MAIN_ROOM_PREFIX': '../'}, clear=False):
+            with self.assertRaises(ValueError):
+                module.WatchService(':memory:', 'test-key', 'test-secret', 'ws://127.0.0.1:7880')
+
+    def test_explicit_loopback_cors_does_not_allow_other_origins(self):
+        with patch.dict(os.environ, {'WATCH_ALLOW_LOOPBACK_ORIGINS': '1'}, clear=False):
+            server = module.serve(self.svc, port=0, allowed_origins=('https://watch.example',))
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            url = 'http://127.0.0.1:' + str(server.server_port) + '/healthz'
+            for origin, accepted in [('http://127.0.0.1:39107', True), ('http://127.0.0.1:64161', True),
+                                     ('https://watch.example', True), ('http://127.0.0.1.evil.test:39107', False),
+                                     ('https://evil.test', False), ('http://127.0.0.1', False)]:
+                request = urllib.request.Request(url, headers={'Origin': origin})
+                with urllib.request.urlopen(request) as response:
+                    self.assertEqual(response.headers.get('Access-Control-Allow-Origin'), origin if accepted else None)
+        finally:
+            server.shutdown()
+            server.server_close()
+            thread.join()
+
     def test_authenticated_session_identity(self):
         guest = self.svc.handle('/api/join', {'code': self.code, 'key': self.invite, 'name': '朋友'})
         for info, role in ((self.created, 'host'), (guest, 'member')):
@@ -105,6 +148,15 @@ class WatchServiceTests(unittest.TestCase):
             with urllib.request.urlopen(request) as response:
                 self.assertEqual(response.headers['Cache-Control'], 'no-store')
                 self.assertEqual(json.load(response)['role'], 'host')
+            public_room = self.svc.handle('/api/create', {'name': 'public host'})
+            join = urllib.request.Request(base + '/api/join',
+                data=json.dumps({'code': public_room['code'], 'name': 'guest'}).encode(),
+                headers={'Content-Type': 'application/json'}, method='POST')
+            with urllib.request.urlopen(join) as response:
+                joined = json.load(response)
+                self.assertFalse(joined['isHost'])
+                self.assertTrue(joined['sessionCredential'])
+                self.assertNotIn('hostKey', joined)
         finally:
             server.shutdown()
             server.server_close()

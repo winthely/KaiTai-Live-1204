@@ -1,8 +1,8 @@
-# 一起看房间服务（本地开发版）
+# 一起看房间服务
 
 `watch_service.py` 是根据仓库中客户端调用和设计记录重新编写的房间服务，**不是原线上服务的源码**。它负责创建和加入房间、签发 LiveKit 令牌、切换模式、更新会议窗口心跳和撤销邀请；音视频仍由单独的 LiveKit 服务处理。
 
-当前仅用于本地开发和协议验证，不能直接替换线上服务。客户端增加了新协议支持，但默认继续连接原有服务；测试环境必须显式启用配置。
+该服务最初用于本地开发和协议验证，不能直接覆盖旧版线上服务。新版独立入口的实际部署、旧版兼容边界和回滚方法见 `docs/watch-online-v2.md`；仓库默认配置仍供隔离测试使用。
 
 ## 配置和运行
 
@@ -21,7 +21,7 @@ python3 deploy/watch_service.py
 
 默认只监听 `127.0.0.1:7882`。`WATCH_HOST`、`WATCH_PORT` 可调整监听地址；跨域开发时用 `WATCH_ALLOWED_ORIGINS` 指定逗号分隔的允许来源，默认不允许跨域。反向代理需处理 TLS。生产环境不得使用 LiveKit 开发模式密钥。
 
-仅在隔离测试副本中，修改 `web/watch-config.js`，将 `enabled` 设置为 `true`，`api` 设为测试房间服务地址（同源代理可填空字符串），`inviteBase` 设为测试网页地址（以 `/` 结尾）。HTTPS 网页必须配套 HTTPS API 和 WSS LiveKit。启用后可选择设置房间密码，手动加入时须输入该密码；未设置密码的房间通过邀请链接加入。
+仅在隔离测试副本中，修改 `web/watch-config.js`，将 `enabled` 设置为 `true`，`api` 设为测试房间服务地址（同源代理可填空字符串），`inviteBase` 设为测试网页地址（以 `/` 结尾）。HTTPS 网页必须配套 HTTPS API 和 WSS LiveKit。未设置密码的房间可通过房间号或有效邀请链接加入；设置密码的房间可使用房间号和密码，或有效邀请链接加入。
 
 运行测试：
 
@@ -38,7 +38,7 @@ python3 tools/smoke/watch_service_test.py
 | 接口 | 请求字段 | 说明 |
 | --- | --- | --- |
 | `/api/create` | `name`, `mode`, 可选 `password` | 返回 `code`, `key`（邀请密钥）, `hostKey`（房主密钥）, `hostIdentity`, `token`, `wsUrl`, `isHost`, `mode` |
-| `/api/join` | `code`, `name`, `key` 或 `password` | 必须有有效邀请密钥或房间密码，返回访客令牌 |
+| `/api/join` | `code`, `name`, 可选 `key` 或 `password` | 无密码房间允许仅凭房间号加入；否则须提供有效邀请密钥或房间密码，返回访客令牌。显式传入无效凭证不会回退到仅凭房间号加入。 |
 | `/api/rotate` | `code`, `hostKey` | 返回新 `key`，旧邀请密钥立即失效 |
 | `/api/mode` | `code`, `hostKey`, `mode` | 更新为 `follow` 或 `share` |
 | `/api/resume` | `code`, `hostKey`, 可选 `key` | 重新签发房主令牌 |

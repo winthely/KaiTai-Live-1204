@@ -1,3 +1,1 @@
-// Leave disabled for the existing online service. For an isolated test deployment,
-// set enabled to true and provide the test API and public invitation page URLs.
-window.KAITAI_WATCH_SERVICE = { enabled: false, api: '', inviteBase: '' };
+window.KAITAI_WATCH_SERVICE = { enabled: true, api: 'https://watch.wusi321.top/v2', inviteBase: 'https://watch.wusi321.top/v2/' };

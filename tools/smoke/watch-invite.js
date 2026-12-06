@@ -62,5 +62,18 @@ async function test(id,fn){await runCase(reporter,'invite.'+id,fn,25000);const r
     expectTrue(await host.evaluate(()=>{const u=new URL(document.getElementById('watchInviteValue').value);return u.searchParams.get('key')===WATCH._key&&u.searchParams.get('key')!==window.oldInviteKey}));
     expectTrue(await host.evaluate(async()=>{async function join(key){return fetch(WATCH.api+'/api/join',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({code:WATCH.code,key,name:'test'})})}const old=await join(window.oldInviteKey),current=await join(WATCH._key);return old.status===403&&current.status===200}));
   });
+  await test('join_by_code',async({expectTrue})=>{
+    const openHost=await page('http://127.0.0.1:39108/');
+    await openHost.waitForFunction(()=>typeof WATCH!=='undefined'&&window.KAITAI_WATCH_SERVICE?.enabled,null,{timeout:15000});
+    await openHost.evaluate(()=>{document.getElementById('watchNick').value='open host';document.getElementById('watchCreatePassword').value='';document.getElementById('watchCreate').click()});
+    await openHost.waitForFunction(()=>WATCH.joined,null,{timeout:15000});
+    const code=await openHost.evaluate(()=>WATCH.code);
+    const member=await page('http://127.0.0.1:39108/');
+    await member.waitForFunction(()=>typeof WATCH!=='undefined'&&window.KAITAI_WATCH_SERVICE?.enabled,null,{timeout:15000});
+    await member.evaluate(code=>{document.getElementById('watchNick').value='member';document.getElementById('watchCode').value=code;document.getElementById('watchPassword').value='';document.getElementById('watchJoin').click()},code);
+    await member.waitForFunction(()=>WATCH.joined,null,{timeout:15000});
+    await openHost.waitForFunction(()=>WATCH.room.remoteParticipants.size===1,null,{timeout:15000});
+    expectTrue(await member.evaluate(()=>WATCH.joined&&!WATCH.isHost&&WATCH.room.state==='connected'&&!!WATCH._session?.sessionCredential));
+  });
 }catch(e){if(e instanceof ProtocolError)protocolError=true;console.error('runner: '+e.message);reporter.remaining(setupError?'隔离环境不可用：'+setupError:'前置测试异常',['invite.cleanup'])}
 finally{let ok=true;try{for(const ctx of contexts)await ctx.close();if(browser)await browser.close();if(stack&&stack.exitCode===null&&stack.signalCode===null){const done=new Promise(r=>stack.once('exit',r));stack.kill('SIGINT');await Promise.race([done,sleep(8000).then(()=>{throw Error('隔离服务未退出')})])}}catch(e){ok=false;console.error('cleanup: '+e.message)}if(!reporter.results.has('invite.cleanup'))reporter.check('invite.cleanup',ok);try{const report=reporter.report();console.log(JSON.stringify(report,null,2));process.exitCode=protocolError?3:report.exitCode}catch(e){console.error('结果协议错误：'+e.message);process.exitCode=3}}})();

@@ -6,5 +6,6 @@
   {"id":"invite.join","required":true},
   {"id":"invite.manual_copy","required":true},
   {"id":"invite.rotate","required":true},
+  {"id":"invite.join_by_code","required":true},
   {"id":"invite.cleanup","required":true}
 ]
