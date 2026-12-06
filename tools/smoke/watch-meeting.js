@@ -7,7 +7,7 @@
 // 用法: node tools/smoke/watch-meeting.js http://127.0.0.1:39108
 const { chromium } = require('./pw-launch');
 const BASE = process.argv[2] || 'http://127.0.0.1:39108';
-const SVC = 'http://101.132.78.110:7882';
+const SVC = process.env.WATCH_TEST_API || 'http://101.132.78.110:7882';
 
 async function roomState(code) {
   const r = await fetch(`${SVC}/api/room?code=${code}`);
@@ -23,7 +23,7 @@ async function roomState(code) {
       method: 'POST', headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ name: '房主', mode: 'share' }),
     })).json();
-    const { code, key, token, wsUrl } = created;
+    const { code, key, token, wsUrl, hostKey, hostIdentity } = created;
     out['1_创建共享房间'] = { mode: created.mode, 成功: created.mode === 'share' && !!token };
 
     // 2. 房主会议窗进房 + 心跳
@@ -32,7 +32,8 @@ async function roomState(code) {
     const hostErr = [];
     host.on('pageerror', e => hostErr.push(String(e)));
     const murl = `${BASE}/meeting.html?code=${code}&key=${key}&token=${encodeURIComponent(token)}`
-      + `&ws=${encodeURIComponent(wsUrl)}&nick=${encodeURIComponent('房主')}&host=1`;
+      + `&ws=${encodeURIComponent(wsUrl)}&nick=${encodeURIComponent('房主')}&host=1`
+      + `&hostKey=${encodeURIComponent(hostKey || '')}&hostIdentity=${encodeURIComponent(hostIdentity || '')}`;
     await host.goto(murl, { waitUntil: 'domcontentloaded' });
     await host.waitForTimeout(4000);
     const hostState = await host.evaluate(() => ({
@@ -98,4 +99,10 @@ async function roomState(code) {
     await browser.close().catch(() => {});
   }
   console.log(JSON.stringify(out, null, 2));
+  const pageErrors = out['附_pageerror'];
+  const hasPageErrors = Array.isArray(pageErrors) ? pageErrors.length > 0
+    : !!pageErrors && Object.values(pageErrors).some(v => Array.isArray(v) && v.length > 0);
+  if (out['异常'] || hasPageErrors || Object.values(out).some(v => v && v['成功'] === false)) {
+    process.exitCode = 1;
+  }
 })();

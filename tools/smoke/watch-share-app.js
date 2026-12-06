@@ -3,7 +3,7 @@
 // 断言：点 app 选项 → 走 captureStream（appCapture=true）→ 共享发布成功 → 停止后清理
 const { chromium } = require('./pw-launch');
 const BASE = process.argv[2] || 'http://127.0.0.1:39108';
-const SVC = 'http://101.132.78.110:7882';
+const SVC = process.env.WATCH_TEST_API || 'http://101.132.78.110:7882';
 
 (async () => {
   const out = {};
@@ -17,7 +17,7 @@ const SVC = 'http://101.132.78.110:7882';
       method: 'POST', headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ name: '房', mode: 'share' }),
     })).json();
-    const { code, key, token, wsUrl } = created;
+    const { code, key, token, wsUrl, hostKey, hostIdentity } = created;
     const ctx = await browser.newContext();
     await ctx.addInitScript(() => {
       localStorage.setItem('__kaitai_current', JSON.stringify({ name: '测试台', url: '/__test-pattern.mp4' }));
@@ -26,7 +26,8 @@ const SVC = 'http://101.132.78.110:7882';
     const errs = [];
     host.on('pageerror', e => errs.push(String(e)));
     await host.goto(`${BASE}/meeting.html?code=${code}&token=${encodeURIComponent(token)}`
-      + `&ws=${encodeURIComponent(wsUrl)}&nick=房&host=1&key=${key}`, { waitUntil: 'domcontentloaded' });
+      + `&ws=${encodeURIComponent(wsUrl)}&nick=房&host=1&key=${key}`
+      + `&hostKey=${encodeURIComponent(hostKey || '')}&hostIdentity=${encodeURIComponent(hostIdentity || '')}`, { waitUntil: 'domcontentloaded' });
     await host.waitForTimeout(3500);
 
     await host.click('#bShare');
@@ -59,4 +60,10 @@ const SVC = 'http://101.132.78.110:7882';
     await browser.close().catch(() => {});
   }
   console.log(JSON.stringify(out, null, 2));
+  const pageErrors = out['附_pageerror'];
+  const hasPageErrors = Array.isArray(pageErrors) ? pageErrors.length > 0
+    : !!pageErrors && Object.values(pageErrors).some(v => Array.isArray(v) && v.length > 0);
+  if (out['异常'] || hasPageErrors || Object.values(out).some(v => v && v['成功'] === false)) {
+    process.exitCode = 1;
+  }
 })();

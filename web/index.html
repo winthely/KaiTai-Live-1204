@@ -87,6 +87,7 @@
   <main class="stage">
     <div class="screen" id="screen">
       <video id="video" playsinline></video>
+      <div id="watchSharedDisplay" hidden aria-label="当前共享画面"></div>
       <!-- 视频通话 PiP 小窗：开摄像头的人浮在节目画面上（原型第 3 屏），可拖拽 -->
       <div id="watchFloat" hidden></div>
       <div class="play-state" id="playState"><div class="badge" id="playStateBadge"></div></div>
@@ -96,16 +97,19 @@
       </div>
     </div>
 
+    <button id="watchStart" class="watch-start" type="button">＋ 发起「一起看」—— 和朋友同步看，或共享你的画面</button>
     <div id="watchBar" hidden>
       <button id="watchBarMic" class="wb-btn" title="麦克风">🎙 开麦</button>
       <button id="watchBarCam" class="wb-btn" title="摄像头">📷</button>
-      <button id="watchBarShare" class="wb-btn" title="共享屏幕：先尝试直接抓本应用画面，抓不了会弹系统选择器">🖥 共享</button>
+      <button id="watchBarShare" class="wb-btn" title="选择屏幕或应用窗口共享">🖥 共享</button>
+      <button id="watchBarReturnFollow" class="wb-btn" hidden>返回跟随</button>
+      <button id="watchBarShowShare" class="wb-btn" hidden>观看共享</button>
       <span class="wb-members" id="watchBarMembers" title="点击打开面板看成员列表"></span>
       <span style="flex:1"></span>
       <label class="wb-duck" title="说话降背景音：有人说话时节目音量降到该比例，0%=关闭避让">
         背景音<input type="range" id="watchDuckPct" min="0" max="100" step="5"><span id="watchDuckPctV">30%</span>
       </label>
-      <button id="watchBarLink" class="wb-btn" title="复制邀请链接">🔗</button>
+      <button id="watchBarLink" class="wb-btn" title="复制邀请链接">🔗 邀请好友</button>
       <button id="watchBarPanel" class="wb-btn" title="打开一起看面板（成员/聊天/跟随/设备测试）">☰ 面板</button>
       <button id="watchBarLeave" class="wb-btn danger" title="离开房间">离开</button>
     </div>
@@ -535,24 +539,38 @@
         </div>
         <div class="watch-row" style="margin-top:10px">
           <input id="watchNick" class="src-input" placeholder="你的昵称" maxlength="16" autocomplete="off">
-          <button class="btn ok" id="watchCreate">创建房间并邀请</button>
         </div>
+        <div class="watch-row" id="watchPasswordRow" hidden style="margin-top:8px">
+          <input id="watchCreatePassword" type="password" class="src-input" aria-label="创建房间密码（可选）" placeholder="设置房间密码（可选）" maxlength="128" autocomplete="off">
+        </div>
+        <div class="ai-hint" id="watchPasswordHelp" hidden>不设置密码时，朋友需要通过邀请链接加入；若要用房间码加入，请创建时设置密码并告知朋友。</div>
+        <button class="btn ok" id="watchCreate" style="margin-top:8px">创建房间并邀请</button>
         <div class="watch-sec" style="margin-top:16px">或加入房间（输入 6 位房间码）</div>
         <div class="watch-row">
           <input id="watchCode" class="src-input" placeholder="房间码，如 CAAT8S" maxlength="6" autocomplete="off" style="text-transform:uppercase">
-          <button class="btn ok" id="watchJoin">加入</button>
         </div>
-        <div class="ai-hint" id="watchHint"></div>
-        <div class="ai-test-status" style="margin-top:10px">房间最多 8 人。语音连麦建议戴耳机，避免回声。文字聊天与切台同步走服务器中继。</div>
+        <div class="watch-row" id="watchJoinPasswordRow" hidden style="margin-top:8px">
+          <input id="watchPassword" type="password" class="src-input" aria-label="加入房间密码" placeholder="输入房主设置的房间密码" maxlength="128" autocomplete="off">
+        </div>
+        <button class="btn ok" id="watchJoin" style="margin-top:8px">加入</button>
+        <div class="watch-error" id="watchHint" role="alert"></div>
+        <div class="ai-test-status" style="margin-top:10px">语音连麦建议戴耳机，避免回声。文字聊天与切台同步走服务器中继。</div>
       </div>
       <!-- 已加入态（原型第 3 屏）：控制全在底部通话条，抽屉只留信息区——
           房间码小字 + 撤销链接 / 成员 / 跟随 / 聊天；摄像头在 PiP 小窗、共享在通话条 -->
       <div id="watchRoom" hidden>
         <div class="watch-room-sub">
           房间 <b id="watchCodeBig">—</b>
+          <button class="btn" id="watchCopyCode" type="button" aria-label="复制房间号">复制房间号</button>
           <button class="btn" id="watchRotate" title="撤销旧邀请链接（已发出去的链接会失效）" hidden>撤销链接</button>
           <button class="btn danger" id="watchLeave">离开房间</button>
         </div>
+        <div class="watch-sec" style="margin-top:12px">邀请链接</div>
+        <div class="watch-row" style="margin-top:8px">
+          <input id="watchInviteValue" class="src-input" style="min-width:0" aria-label="邀请链接" readonly>
+          <button class="btn" id="watchInviteCopy" type="button">复制链接</button>
+        </div>
+        <div id="watchInviteHelp" class="ai-test-status" style="margin-top:6px" role="status"></div>
         <!-- 屏幕共享画面区（整宽，点它放大到主屏）；摄像头画面浮在主界面 PiP 小窗 -->
         <div class="watch-stage" id="watchStage" hidden></div>
         <div class="watch-sec" id="watchModeSub">成员（房主切台，全员跟随）</div>
@@ -589,6 +607,8 @@
 </div>
 
 <script src="./vendor/livekit-client.umd.js"></script>
+<script src="./js/share-control.js"></script>
+<script src="./watch-config.js"></script>
 <script src="./js/00-core.js"></script>
 <script src="./js/10-mpv-pip.js"></script>
 <script src="./js/20-pwa-boot.js"></script>

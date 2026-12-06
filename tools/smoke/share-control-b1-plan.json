@@ -1,0 +1,150 @@
+[
+  {
+    "id": "b1.current_generation",
+    "required": true
+  },
+  {
+    "id": "b1.delayed_old_notification",
+    "required": true
+  },
+  {
+    "id": "b1.delayed_old_callback",
+    "required": true
+  },
+  {
+    "id": "b1.delayed_disconnect_reconcile",
+    "required": true
+  },
+  {
+    "id": "b1.closed_monitor",
+    "required": true
+  },
+  {
+    "id": "b1.monitor_restart_inflight",
+    "required": true
+  },
+  {
+    "id": "b1.release_pending",
+    "required": true
+  },
+  {
+    "id": "b1.old_release_guard",
+    "required": true
+  },
+  {
+    "id": "b1.old_state_release_guard",
+    "required": true
+  },
+  {
+    "id": "b1.wait_for_old_disconnect",
+    "required": true
+  },
+  {
+    "id": "b1.wrong_share_room",
+    "required": true
+  },
+  {
+    "id": "b1.state_query_failure",
+    "required": true
+  },
+  {
+    "id": "b1.viewer_token_failure",
+    "required": true
+  },
+  {
+    "id": "b1.connection_failure",
+    "required": true
+  },
+  {
+    "id": "b1.publish_failure",
+    "required": true
+  },
+  {
+    "id": "b1.stop_failure",
+    "required": true
+  },
+  {
+    "id": "b1.repeat_stop",
+    "required": true
+  },
+  {
+    "id": "b1.repeat_claim",
+    "required": true
+  },
+  {
+    "id": "b1.cancel_pending_claim",
+    "required": true
+  },
+  {
+    "id": "b1.capture_cancel",
+    "required": true
+  },
+  {
+    "id": "b1.stale_state_response",
+    "required": true
+  },
+  {
+    "id": "b1.invalid_state",
+    "required": true
+  },
+  {
+    "id": "b1.publisher_view_conflict",
+    "required": true
+  },
+  {
+    "id": "b1.unexpected_disconnect",
+    "required": true
+  },
+  {
+    "id": "b1.main_room_independence",
+    "required": true
+  },
+  {
+    "id": "b1.no_render_before_verification",
+    "required": true
+  },
+  {
+    "id": "b1.wait_for_pending_connect",
+    "required": true
+  },
+  {
+    "id": "b1.state_rollback",
+    "required": true
+  },
+  {
+    "id": "b1.monitor_failure",
+    "required": true
+  },
+  {
+    "id": "b1.close_pending_claim",
+    "required": true
+  },
+  {
+    "id": "b1.render_failure",
+    "required": true
+  },
+  {
+    "id": "b1.multiple_capture_tracks",
+    "required": true
+  },
+  {
+    "id": "b1.authority_expiry",
+    "required": true
+  },
+  {
+    "id": "b1.integration_setup",
+    "required": true
+  },
+  {
+    "id": "b1.host_publish_member_view",
+    "required": true
+  },
+  {
+    "id": "b1.member_publish_host_view",
+    "required": true
+  },
+  {
+    "id": "b1.integration_cleanup",
+    "required": true
+  }
+]

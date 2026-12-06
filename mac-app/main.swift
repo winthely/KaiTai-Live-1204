@@ -1,6 +1,37 @@
 import AppKit
 import WebKit
 import Network
+import CryptoKit
+
+// Persist only selected lifecycle metadata; never accept URLs, credentials or error text.
+private enum WatchHandoffTrace {
+    static var windowID = ""
+    static var sessionTag = ""
+    static func begin(_ context: [String: Any]?) {
+        windowID = UUID().uuidString
+        let value = context?["sessionId"] as? String ?? ""
+        sessionTag = value.isEmpty ? "" : SHA256.hash(data: Data(value.utf8)).prefix(8).map { String(format: "%02x", $0) }.joined()
+        record("handoff_started")
+    }
+    static func record(_ event: String, fields: [String: Any] = [:]) {
+        let base = ProcessInfo.processInfo.environment["KAITAI_HANDOFF_LOG_DIR"].map { URL(fileURLWithPath: $0, isDirectory: true) }
+            ?? FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Application Support/IPTVWeb/diagnostics", isDirectory: true)
+        do {
+            try FileManager.default.createDirectory(at: base, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+            let file = base.appendingPathComponent("watch-handoff.jsonl")
+            if !FileManager.default.fileExists(atPath: file.path) {
+                FileManager.default.createFile(atPath: file.path, contents: nil, attributes: [.posixPermissions: 0o600])
+            }
+            var entry: [String: Any] = ["event": event, "timestamp": ISO8601DateFormatter().string(from: Date()),
+                                        "window_id": windowID, "session_id_hash": sessionTag]
+            for (key, value) in fields { entry[key] = value }
+            let data = try JSONSerialization.data(withJSONObject: entry, options: [.sortedKeys])
+            let handle = try FileHandle(forWritingTo: file)
+            defer { try? handle.close() }
+            try handle.seekToEnd(); try handle.write(contentsOf: data); try handle.write(contentsOf: Data([10]))
+        } catch { NSLog("[IPTV] 交接诊断写入失败") }
+    }
+}
 
 // MARK: - 极简静态文件服务（只绑 127.0.0.1，进程退出即消失）
 
@@ -302,21 +333,92 @@ final class MediaPermissionUIDelegate: NSObject, WKUIDelegate {
 /// 主程序网页发 {action:"watch-win", url:...} 弹出，op:"close" 关闭。
 /// 会议窗口自己持有 WKWebView（meeting.html），LiveKit 连接只活在窗口里，
 /// 主程序让位继续播节目；窗口关掉后主程序通过 /api/room 轮询回接。
-final class MeetingWindowController: NSObject, NSWindowDelegate {
+final class MeetingWindowController: NSObject, NSWindowDelegate, WKNavigationDelegate {
     private(set) var window: NSWindow?
     private var webView: EditingWebView?
     private var mediaDelegate: MediaPermissionUIDelegate?
+    private var closeInProgress = false
+    private var allowClose = false
+    private var handoffReady = false
+    var isHandoffReady: Bool { handoffReady && window != nil && !closeInProgress }
+    private var handoffAttempt = UUID()
 
     /// 会议网页 → 原生：目前只有 {action:"watch-win", op:"close"}（离开房间关窗）
     final class Bridge: NSObject, WKScriptMessageHandlerWithReply {
         static let name = "iptv"
         var onClose: (() -> Void)?
+        var onNeedCurrent: (() -> Void)?
+        var onFocusMain: (() -> Void)?
+        var onControl: (([String: Any]) -> Void)?
+        var onReady: (() -> Void)?
+        var onFailure: (() -> Void)?
+        weak var target: WKWebView?
+        var expectedURL: URL?
+        var pendingContext: [String: Any]?
+        var contextConsumed = false
+        var contextDeadline: Date = .distantPast
         func userContentController(_ ucc: WKUserContentController,
                                    didReceive message: WKScriptMessage,
                                    replyHandler: @escaping (Any?, String?) -> Void) {
             let reply: (Any?, String?) -> Void = { p, e in DispatchQueue.main.async { replyHandler(p, e) } }
             guard let body = message.body as? [String: Any],
                   body["action"] as? String == "watch-win" else { reply(nil, "unsupported"); return }
+            guard message.frameInfo.isMainFrame, let sourceView = message.webView,
+                  let target = target, sourceView === target,
+                  let expected = expectedURL, let actual = message.frameInfo.request.url,
+                  actual.scheme == expected.scheme, actual.host == expected.host,
+                  actual.port == expected.port, actual.path == expected.path,
+                  actual.query == nil, actual.fragment == nil else { reply(nil, "invalid window"); return }
+            if body["op"] as? String == "consume-session" {
+                guard Date() < contextDeadline, let context = pendingContext else {
+                    pendingContext = nil
+                    reply(nil, "session unavailable")
+                    return
+                }
+                pendingContext = nil
+                contextConsumed = true
+                WatchHandoffTrace.record("session_consumed", fields: ["bridge_type": "consume-session"])
+                reply(context, nil)
+                return
+            }
+            if body["op"] as? String == "ready", contextConsumed, body["mainState"] as? String == "connected" {
+                DispatchQueue.main.async { self.onReady?() }
+                reply(["ok": true], nil); return
+            }
+            if body["op"] as? String == "failed" {
+                DispatchQueue.main.async { self.onFailure?() }
+                reply(["ok": true], nil); return
+            }
+            if body["op"] as? String == "diagnostic" {
+                let states = ["connected", "connecting", "disconnected", "reconnecting", "signalReconnecting", "none"]
+                var fields: [String: Any] = ["bridge_type": "diagnostic"]
+                if let state = body["mainState"] as? String, states.contains(state) { fields["main_room_state"] = state }
+                if let state = body["shareState"] as? String, states.contains(state) { fields["share_room_state"] = state }
+                if let generation = body["generation"] as? Int, generation >= 0 { fields["generation"] = generation }
+                if let sid = body["trackSid"] as? String, sid.range(of: "^TR_[A-Za-z0-9]{1,80}$", options: .regularExpression) != nil { fields["track_sid"] = sid }
+                if let stage = body["stage"] as? String, ["state", "share_error", "share_start", "share_stop", "share_view"].contains(stage) { fields["stage"] = stage }
+                WatchHandoffTrace.record("media_state", fields: fields)
+                reply(["ok": true], nil); return
+            }
+            if body["op"] as? String == "need-current" {
+                DispatchQueue.main.async { self.onNeedCurrent?() }
+                reply(["ok": true], nil)
+                return
+            }
+            if body["op"] as? String == "focus-main" {
+                DispatchQueue.main.async { self.onFocusMain?() }
+                reply(["ok": true], nil)
+                return
+            }
+            if body["op"] as? String == "receive-control",
+               let payload = body["message"] as? [String: Any],
+               let type = payload["t"] as? String,
+               ["switch", "now", "position", "live-position"].contains(type) {
+                DispatchQueue.main.async { self.onControl?(payload) }
+                reply(["ok": true], nil)
+                return
+            }
+            guard body["op"] as? String == "close" else { reply(nil, "unsupported"); return }
             DispatchQueue.main.async { self.onClose?() }
             reply(["ok": true], nil)
         }
@@ -324,8 +426,41 @@ final class MeetingWindowController: NSObject, NSWindowDelegate {
     private let bridge = Bridge()
 
     var onClose: (() -> Void)?
+    var onNeedCurrent: (() -> Void)?
+    var onFocusMain: (() -> Void)?
+    var onControl: (([String: Any]) -> Void)?
 
-    func open(url: URL) {
+    func relay(_ payload: [String: Any], reply: @escaping (Bool) -> Void) {
+        guard let webView, window != nil else { reply(false); return }
+        webView.callAsyncJavaScript("return await window.__meetingRelay(message)",
+                                    arguments: ["message": payload], in: nil, in: .page) { result in
+            switch result {
+            case .success(let value): reply((value as? Bool) == true)
+            case .failure: reply(false)
+            }
+        }
+    }
+
+    func open(url: URL, context: [String: Any]? = nil) {
+        if context != nil {
+            handoffReady = false
+            handoffAttempt = UUID()
+            let attempt = handoffAttempt
+            WatchHandoffTrace.begin(context)
+            DispatchQueue.main.asyncAfter(deadline: .now() + 20) { [weak self] in
+                guard let self, self.handoffAttempt == attempt, !self.handoffReady, self.window != nil else { return }
+                WatchHandoffTrace.record("handoff_failed", fields: ["error_stage": "ready_timeout"])
+                self.close()
+            }
+        }
+        bridge.expectedURL = url
+        bridge.pendingContext = context
+        bridge.contextConsumed = false
+        bridge.contextDeadline = Date().addingTimeInterval(30)
+        let deadline = bridge.contextDeadline
+        DispatchQueue.main.asyncAfter(deadline: .now() + 30) { [weak bridge] in
+            if bridge?.contextDeadline == deadline { bridge?.pendingContext = nil }
+        }
         if let win = window {
             webView?.load(URLRequest(url: url))
             win.makeKeyAndOrderFront(nil)
@@ -336,6 +471,8 @@ final class MeetingWindowController: NSObject, NSWindowDelegate {
             contentRect: NSRect(x: 0, y: 0, width: 1280, height: 800),
             styleMask: [.titled, .closable, .miniaturizable, .resizable],
             backing: .buffered, defer: false)
+        // 生命周期由控制器强引用和 windowWillClose 管理，关闭时不要让 AppKit 再次释放。
+        win.isReleasedWhenClosed = false
         win.title = "开台 · 一起看"
         win.minSize = NSSize(width: 960, height: 600)   // 会议窗最小可用尺寸
         win.center()
@@ -349,12 +486,27 @@ final class MeetingWindowController: NSObject, NSWindowDelegate {
         config.preferences.setValue(true, forKey: "developerExtrasEnabled")
         config.mediaTypesRequiringUserActionForPlayback = []
         bridge.onClose = { [weak self] in self?.close() }
+        bridge.onNeedCurrent = { [weak self] in self?.onNeedCurrent?() }
+        bridge.onFocusMain = { [weak self] in self?.onFocusMain?() }
+        bridge.onControl = { [weak self] payload in self?.onControl?(payload) }
+        bridge.onReady = { [weak self] in
+            guard let self, !self.closeInProgress else { return }
+            self.handoffReady = true
+            WatchHandoffTrace.record("handoff_ready", fields: ["bridge_type": "ready", "main_room_state": "connected"])
+        }
+        bridge.onFailure = { [weak self] in
+            guard let self else { return }
+            WatchHandoffTrace.record("handoff_failed", fields: ["error_stage": self.handoffReady ? "main_disconnected" : "bootstrap"])
+            self.close()
+        }
         config.userContentController.addScriptMessageHandler(
             bridge, contentWorld: .page, name: Bridge.name)
         let wv = EditingWebView(frame: NSRect(x: 0, y: 0, width: 1280, height: 800), configuration: config)
+        bridge.target = wv
         wv.autoresizingMask = [.width, .height]
         let md = MediaPermissionUIDelegate()
         wv.uiDelegate = md
+        wv.navigationDelegate = self
         self.mediaDelegate = md
         win.contentView = wv
         win.delegate = self
@@ -366,10 +518,33 @@ final class MeetingWindowController: NSObject, NSWindowDelegate {
     }
 
     func close() {
-        window?.close()
+        window?.performClose(nil)
+    }
+
+    func windowShouldClose(_ sender: NSWindow) -> Bool {
+        if allowClose { return true }
+        if closeInProgress { return false }
+        closeInProgress = true
+        WatchHandoffTrace.record("window_closing")
+        let finish: () -> Void = { [weak self, weak sender] in
+            guard let self, self.closeInProgress else { return }
+            self.closeInProgress = false
+            self.allowClose = true
+            sender?.performClose(nil)
+        }
+        if let view = webView {
+            view.callAsyncJavaScript("return await window.__meetingCloseForHandoff()",
+                                     arguments: [:], in: nil, in: .page) { _ in finish() }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 20) { finish() }
+        } else { DispatchQueue.main.async { finish() } }
+        return false
     }
 
     func windowWillClose(_ notification: Notification) {
+        WatchHandoffTrace.record("window_closed")
+        handoffAttempt = UUID()
+        bridge.pendingContext = nil
+        bridge.target = nil
         window?.delegate = nil
         let cb = onClose
         onClose = nil
@@ -381,6 +556,22 @@ final class MeetingWindowController: NSObject, NSWindowDelegate {
             webView = nil
             cb?()   // 通知 AppDelegate 解引用本控制器
         }
+    }
+
+    func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) {
+        guard webView === self.webView else { return }
+        WatchHandoffTrace.record("handoff_failed", fields: ["error_stage": "navigation"])
+        close()
+    }
+    func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {
+        guard webView === self.webView else { return }
+        WatchHandoffTrace.record("handoff_failed", fields: ["error_stage": "navigation"])
+        close()
+    }
+    func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
+        guard webView === self.webView else { return }
+        WatchHandoffTrace.record("handoff_failed", fields: ["error_stage": "web_process"])
+        close()
     }
 }
 
@@ -408,6 +599,12 @@ final class JSBridge: NSObject, WKScriptMessageHandlerWithReply {
 
     /// 一起看会议窗口：{action:"watch-win", url/op} 由 AppDelegate 注入实现
     var watchWinHandler: (([String: Any]) -> Void)?
+    var secureWatchWinHandler: ((URL, [String: Any]) -> Bool)?
+    var trustedMainView: (() -> WKWebView?)?
+    var meetingIsOpen: (() -> Bool)?
+    var meetingIsReady: (() -> Bool)?
+    var relayMeeting: (([String: Any], @escaping (Bool) -> Void) -> Void)?
+    var focusMeeting: (() -> Void)?
 
     func userContentController(_ ucc: WKUserContentController,
                                didReceive message: WKScriptMessage,
@@ -481,7 +678,58 @@ final class JSBridge: NSObject, WKScriptMessageHandlerWithReply {
             reply(["ok": true], nil)
 
         case "watch-win":
-            // 一起看独立会议窗口：{op:"open", url} 弹出 / {op:"close"} 关闭
+            if body["op"] as? String == "recovery" {
+                guard message.frameInfo.isMainFrame, let sourceView = message.webView,
+                      let expectedView = trustedMainView?(), sourceView === expectedView,
+                      let outcome = body["outcome"] as? String, ["connected", "retrying", "rejoin_required"].contains(outcome) else {
+                    reply(nil, "invalid window"); return
+                }
+                WatchHandoffTrace.record("main_recovery", fields: ["bridge_type": "recovery", "recovery_result": outcome])
+                reply(["ok": true], nil); return
+            }
+            if body["op"] as? String == "focus-meeting" {
+                guard message.frameInfo.isMainFrame, let sourceView = message.webView,
+                      let expectedView = trustedMainView?(), sourceView === expectedView else {
+                    reply(nil, "invalid window"); return
+                }
+                DispatchQueue.main.async { self.focusMeeting?() }
+                reply(["ok": true], nil)
+                return
+            }
+            if body["op"] as? String == "relay" {
+                guard message.frameInfo.isMainFrame, let sourceView = message.webView,
+                      let expectedView = trustedMainView?(), sourceView === expectedView,
+                      let payload = body["message"] as? [String: Any],
+                      let type = payload["t"] as? String,
+                      ["switch", "now", "position", "live-position"].contains(type),
+                      let relay = relayMeeting else { reply(nil, "invalid relay"); return }
+                relay(payload) { ok in reply(["ok": ok], nil) }
+                return
+            }
+            if body["op"] as? String == "status" {
+                guard message.frameInfo.isMainFrame, let sourceView = message.webView,
+                      let expectedView = trustedMainView?(), sourceView === expectedView else {
+                    reply(nil, "invalid window"); return
+                }
+                reply(["open": meetingIsOpen?() ?? false, "ready": meetingIsReady?() ?? false], nil)
+                return
+            }
+            if body["op"] as? String == "open-secure" {
+                guard message.frameInfo.isMainFrame, let sourceView = message.webView,
+                      let expectedView = trustedMainView?(), sourceView === expectedView,
+                      let source = message.frameInfo.request.url,
+                      let urlString = body["url"] as? String, let url = URL(string: urlString),
+                      url.scheme == source.scheme, url.host == source.host, url.port == source.port,
+                      url.path == "/meeting.html", url.query == nil, url.fragment == nil,
+                      let context = body["context"] as? [String: Any],
+                      let handler = secureWatchWinHandler else { reply(nil, "invalid session handoff"); return }
+                DispatchQueue.main.async { reply(["ok": handler(url, context)], nil) }
+                return
+            }
+            guard body["op"] as? String == "close", message.frameInfo.isMainFrame,
+                  let sourceView = message.webView, let expectedView = trustedMainView?(),
+                  sourceView === expectedView else { reply(nil, "unsupported"); return }
+            // 只允许主窗口关闭会议窗口；打开须使用一次性内存交接。
             DispatchQueue.main.async { self.watchWinHandler?(body) }
             reply(["ok": true], nil)
 
@@ -786,6 +1034,16 @@ final class JSBridge: NSObject, WKScriptMessageHandlerWithReply {
             DispatchQueue.main.async { view.setPaused(paused) }
             reply(["ok": true], nil)
 
+        case "watch-position":
+            guard let url = body["url"] as? String, !url.isEmpty else { reply(nil, "missing url"); return }
+            DispatchQueue.main.async { reply(view.watchPosition(expectedURL: url), nil) }
+
+        case "watch-seek":
+            guard let url = body["url"] as? String, !url.isEmpty,
+                  let seconds = (body["seconds"] as? NSNumber)?.doubleValue,
+                  seconds.isFinite, seconds >= 0 else { reply(nil, "invalid seek"); return }
+            DispatchQueue.main.async { reply(["ok": view.watchSeek(expectedURL: url, seconds: seconds)], nil) }
+
         case "overlay":
             // 暂停时隐藏 mpv 层，露出网页里的暂停/播放状态图标
             let hidden = body["hidden"] as? Bool ?? false
@@ -1031,6 +1289,30 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
             bridge.playlistsDir = { Self.writableRoot().appendingPathComponent("playlists", isDirectory: true) }
             bridge.editingChanged = { [weak self] on in self?.webIsEditing = on }
             bridge.watchWinHandler = { [weak self] body in self?.handleWatchWin(body) }
+            bridge.trustedMainView = { [weak self] in self?.webView }
+            bridge.meetingIsOpen = { [weak self] in self?.meeting != nil }
+            bridge.meetingIsReady = { [weak self] in self?.meeting?.isHandoffReady ?? false }
+            bridge.focusMeeting = { [weak self] in self?.meeting?.window?.makeKeyAndOrderFront(nil) }
+            bridge.relayMeeting = { [weak self] payload, reply in
+                guard let meeting = self?.meeting else { reply(false); return }
+                meeting.relay(payload, reply: reply)
+            }
+            bridge.secureWatchWinHandler = { [weak self] url, context in
+                guard let self, self.meeting == nil else { return false }
+                let m = MeetingWindowController()
+                m.onClose = { [weak self] in self?.meeting = nil }
+                m.onNeedCurrent = { [weak self] in
+                    self?.webView?.evaluateJavaScript("if (state.current) { watchBroadcastSwitch(state.current.name); watchBroadcastPosition(); }")
+                }
+                m.onFocusMain = { [weak self] in self?.webView?.window?.makeKeyAndOrderFront(nil) }
+                m.onControl = { [weak self] payload in
+                    self?.webView?.callAsyncJavaScript("return window.__watchMeetingControl(message)",
+                        arguments: ["message": payload], in: nil, in: .page) { _ in }
+                }
+                self.meeting = m
+                m.open(url: url, context: context)
+                return true
+            }
             bridge.uiStateChanged = { [weak self] st in
                 guard let self else { return }
                 self.uiState = st

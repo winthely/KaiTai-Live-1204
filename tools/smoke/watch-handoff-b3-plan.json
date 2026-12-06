@@ -1,0 +1,38 @@
+[
+  {
+    "id": "handoff.setup",
+    "required": true
+  },
+  {
+    "id": "handoff.host_transfer",
+    "required": true
+  },
+  {
+    "id": "handoff.host_return",
+    "required": true
+  },
+  {
+    "id": "handoff.guest_transfer",
+    "required": true
+  },
+  {
+    "id": "handoff.guest_return",
+    "required": true
+  },
+  {
+    "id": "handoff.no_url_credentials",
+    "required": true
+  },
+  {
+    "id": "handoff.graceful_cleanup",
+    "required": true
+  },
+  {
+    "id": "handoff.normal_stop_while_picker_open",
+    "required": true
+  },
+  {
+    "id": "handoff.cleanup",
+    "required": true
+  }
+]

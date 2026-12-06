@@ -9,8 +9,8 @@
 //   F 访客（会议窗）发起共享 → 房主主槽=远端共享，停止后恢复
 //   G 胶片条布局：共享主区 + 底部胶片条几何正确
 // 用法: node tools/smoke/watch-meeting-visual.js http://127.0.0.1:39108
-const { chromium } = require('./pw-launch');
-const PW = '/Users/sean/.workbuddy/binaries/node/versions/22.22.2-6/lib/node_modules/@playwright/cli/node_modules/playwright-core';
+const { Reporter, ProtocolError } = require('../test-harness/result');
+const manifest = require('../test-harness/manifest.json');
 const USE_WEBKIT = process.env.BROWSER === 'webkit';
 // WebKit 不支持 fake-device 参数：摄像头用 canvas 假流注入
 const FAKE_CAM = () => {
@@ -23,17 +23,18 @@ const FAKE_CAM = () => {
         x.fillStyle = '#fff'; x.font = 'bold 32px sans-serif'; x.fillText('FAKE CAM', 220, 190); };
       dr(); setInterval(dr, 140);
       const tracks = [cv.captureStream(8).getVideoTracks()[0]];
-      if (c.audio) { try { const s = await orig(c); tracks.push(...s.getAudioTracks()); } catch(e){} }
+      if (c.audio) { const s = await orig(c); tracks.push(...s.getAudioTracks()); }
       return new MediaStream(tracks);
     }
     return orig(c);
   };
 };
 const BASE = process.argv[2] || 'http://127.0.0.1:39108';
-const SVC = 'http://101.132.78.110:7882';
+const SVC = process.env.WATCH_TEST_API || 'http://127.0.0.1:17883';
 const fs = require('fs');
-const SHOTS = '/Users/sean/Documents/kimi/tasks/2026-12-02/20-44-16-0b56601f/shots/meet';
-fs.mkdirSync(SHOTS, { recursive: true });
+const path = require('path');
+const SHOTS_ROOT = process.env.WATCH_SHOTS_DIR || require('os').tmpdir();
+let SHOTS;
 
 // 页面内假 getDisplayMedia：彩色变化 canvas，断言依据 videoWidth + 帧非黑
 const FAKE_DISPLAY = () => {
@@ -88,28 +89,57 @@ function snapInfo() {
 }
 
 (async () => {
-  const out = {};
-  const browser = USE_WEBKIT
-    ? await require(PW).webkit.launch({ headless: true })
-    : await chromium.launch({
-        channel: 'chrome', headless: true,
-        args: ['--use-fake-ui-for-media-stream', '--use-fake-device-for-media-stream',
-               '--autoplay-policy=no-user-gesture-required'],
-      });
+  const reporter = new Reporter(manifest.plans['watch-meeting-visual']);
+  const ids = {
+    'A_摄像头进主槽': 'visual.camera', 'B_共享进主槽摄像头进预览小窗': 'visual.share',
+    'C_宫格两格都在播': 'visual.grid', 'D_停共享后摄像头回主槽': 'visual.stop_share',
+    'E_远端摄像头进主槽_本地进预览': 'visual.remote_camera', 'E2_胶片条几何': 'visual.filmstrip',
+    'F_远端共享优先与恢复': 'visual.remote_share',
+  };
+  const out = new Proxy({}, { set(target, key, value) {
+    if (!ids[key]) throw new Error('未知视觉测试结果: ' + String(key));
+    reporter.check(ids[key], value['成功'], value);
+    target[key] = value;
+    return true;
+  } });
+  let browser;
+  const errs = [];
   try {
+    try {
+      const livekitHealth = process.env.WATCH_TEST_LIVEKIT_HEALTH || 'http://127.0.0.1:17880/';
+      for (const url of [BASE + '/meeting.html', SVC + '/healthz', livekitHealth]) {
+        const response = await fetch(url, { signal: AbortSignal.timeout(5000) });
+        if (!response.ok) throw new Error('前置服务不可用: HTTP ' + response.status);
+      }
+      const { chromium, webkit } = require('./pw-launch');
+      browser = USE_WEBKIT
+        ? await webkit.launch({ headless: true })
+        : await chromium.launch({
+            ...(process.env.CHROME_PATH ? { executablePath: process.env.CHROME_PATH } : { channel: 'chrome' }), headless: true,
+            args: ['--use-fake-ui-for-media-stream', '--use-fake-device-for-media-stream',
+                   '--autoplay-policy=no-user-gesture-required'],
+          });
+      SHOTS = fs.mkdtempSync(path.join(SHOTS_ROOT, 'kaitai-meeting-shots-'));
+      reporter.record('visual.setup', 'PASS', '', { screenshots: SHOTS });
+    } catch (e) {
+      if (e instanceof ProtocolError) throw e;
+      reporter.record('visual.setup', 'BLOCKED', '测试环境不可用: ' + e.message);
+      reporter.remaining('测试环境未就绪', ['visual.cleanup']);
+      return;
+    }
     const created = await (await fetch(SVC + '/api/create', {
       method: 'POST', headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ name: '房主V', mode: 'share' }),
     })).json();
-    const { code, key, token, wsUrl } = created;
+    const { code, key, token, wsUrl, hostKey, hostIdentity } = created;
     const murl = `${BASE}/meeting.html?code=${code}&token=${encodeURIComponent(token)}`
-      + `&ws=${encodeURIComponent(wsUrl)}&nick=${encodeURIComponent('房主V')}&host=1&key=${key}`;
+      + `&ws=${encodeURIComponent(wsUrl)}&nick=${encodeURIComponent('房主V')}&host=1&key=${key}`
+      + `&hostKey=${encodeURIComponent(hostKey || '')}&hostIdentity=${encodeURIComponent(hostIdentity || '')}`;
 
     const ctx = await browser.newContext({ ...(USE_WEBKIT ? { permissions: ['microphone', 'camera'] } : {}) });
     await ctx.addInitScript(FAKE_DISPLAY);
     if (USE_WEBKIT) await ctx.addInitScript(FAKE_CAM);
     const host = await ctx.newPage();
-    const errs = [];
     host.on('pageerror', e => errs.push(String(e)));
     await host.goto(murl, { waitUntil: 'domcontentloaded' });
     await host.waitForTimeout(3500);
@@ -244,11 +274,24 @@ function snapInfo() {
         && F2.sharebar === false && F2.main && F2.main.hasVideo,
     };
 
-    out['附_pageerror'] = errs.slice(0, 5);
   } catch (e) {
-    out['异常'] = String(e && e.stack || e);
+    if (e instanceof ProtocolError) throw e;
+    const next = reporter.plan.find(item => item.id !== 'visual.cleanup' && !reporter.results.has(item.id));
+    if (next) reporter.record(next.id, 'FAIL', String(e && e.stack || e));
+    else if (!reporter.results.has('visual.cleanup')) reporter.record('visual.cleanup', 'FAIL', String(e && e.stack || e));
+    reporter.remaining('前置测试异常，后续场景未执行', ['visual.cleanup']);
   } finally {
-    await browser.close().catch(() => {});
+    let closeError = null;
+    if (browser) { try { await browser.close(); } catch (e) { closeError = e; } }
+    if (!reporter.results.has('visual.cleanup')) {
+      if (closeError || errs.length) reporter.record('visual.cleanup', 'FAIL', closeError ? String(closeError) : '页面异常', { pageErrors: errs.slice(0, 5) });
+      else if (!browser) reporter.record('visual.cleanup', 'BLOCKED', '浏览器未启动');
+      else reporter.check('visual.cleanup', true);
+    }
+    try {
+      const report = reporter.report();
+      console.log(JSON.stringify(report, null, 2));
+      process.exitCode = report.exitCode;
+    } catch (e) { console.error('测试结果协议错误:', e.message); process.exitCode = 3; }
   }
-  console.log(JSON.stringify(out, null, 2));
-})();
+})().catch(e => { console.error('测试运行器异常:', e); process.exitCode = 3; });

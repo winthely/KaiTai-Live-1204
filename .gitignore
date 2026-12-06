@@ -1,6 +1,7 @@
 mac-app/build/
 dist/
 .runtime/
+node_modules/
 .DS_Store
 *.pyc
 icon-proposals/

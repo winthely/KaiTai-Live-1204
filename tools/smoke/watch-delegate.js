@@ -25,7 +25,7 @@ const BASE = process.argv[2] || 'http://127.0.0.1:39108';
     const errs = [];
     main.on('pageerror', e => errs.push(String(e)));
     await main.goto(BASE + '/', { waitUntil: 'domcontentloaded' });
-    await main.waitForTimeout(1500);
+    await main.waitForFunction(() => typeof WATCH !== 'undefined' && typeof setupWatch === 'function', null, {timeout: 15000});
 
     // 选「共享我的屏幕」卡片 → 创建房间
     await main.evaluate(() => {
@@ -35,7 +35,7 @@ const BASE = process.argv[2] || 'http://127.0.0.1:39108';
     });
     await main.waitForTimeout(3000);
     const d1 = await main.evaluate(() => ({
-      winOpened: window.__winOpened,
+      winOpened: window.__winOpened.map(({action, op}) => ({action, op})),
       delegated: WATCH.delegated, joined: WATCH.joined,
       code: WATCH.code, mode: WATCH.mode, hasToken: !!WATCH._token,
       barShareText: document.getElementById('watchBarShare').textContent,
@@ -56,10 +56,11 @@ const BASE = process.argv[2] || 'http://127.0.0.1:39108';
     ).catch(() => null);
     const q = await main.evaluate(() => ({
       code: WATCH.code, token: WATCH._token, ws: WATCH._ws,
-      nick: '房主甲', key: WATCH._key,
+      nick: '房主甲', key: WATCH._key, hostKey: WATCH._hostKey, hostIdentity: WATCH.hostIdentity,
     }));
     await meet.goto(`${BASE}/meeting.html?code=${q.code}&token=${encodeURIComponent(q.token)}`
-      + `&ws=${encodeURIComponent(q.ws)}&nick=${encodeURIComponent(q.nick)}&host=1&key=${encodeURIComponent(q.key)}`,
+      + `&ws=${encodeURIComponent(q.ws)}&nick=${encodeURIComponent(q.nick)}&host=1&key=${encodeURIComponent(q.key)}`
+      + `&hostKey=${encodeURIComponent(q.hostKey)}&hostIdentity=${encodeURIComponent(q.hostIdentity)}`,
       { waitUntil: 'domcontentloaded' });
     await meet.waitForTimeout(4000);
     await main.waitForTimeout(3000);   // 主程序轮询应看到心跳存活
@@ -73,7 +74,16 @@ const BASE = process.argv[2] || 'http://127.0.0.1:39108';
       成功: d2.delegated === true && d2.joined === false && /（1 人）/.test(m2),
     };
 
-    // 关会议窗口 → 主程序 2~12s 内自动回接
+    // 模拟首次回接连接失败：后续轮询必须重试，而不是提前退出托管状态。
+    await main.evaluate(() => {
+      const original = watchConnect;
+      let failOnce = true;
+      watchConnect = function (...args) {
+        if (failOnce) { failOnce = false; window.__resumeFailureInjected = true; return Promise.reject(new Error('模拟回接失败')); }
+        return original.apply(this, args);
+      };
+    });
+    // 关会议窗口 → 主程序重试并自动回接
     await meet.close();
     let d3 = null;
     for (let i = 0; i < 12; i++) {
@@ -83,12 +93,13 @@ const BASE = process.argv[2] || 'http://127.0.0.1:39108';
         isHost: WATCH.isHost, identity: WATCH.identity,
         barShareDisabled: document.getElementById('watchBarShare').disabled,
         barShareText: document.getElementById('watchBarShare').textContent,
+        failureInjected: !!window.__resumeFailureInjected,
       }));
       if (d3.joined && !d3.delegated) break;
     }
     out['3_关窗后主程序自动回接'] = {
       详情: d3,
-      成功: d3.joined === true && d3.delegated === false && d3.isHost === true
+      成功: d3.failureInjected && d3.joined === true && d3.delegated === false && d3.isHost === true
         && /房主/.test(d3.identity) && d3.barShareDisabled === false,
     };
 
@@ -102,9 +113,10 @@ const BASE = process.argv[2] || 'http://127.0.0.1:39108';
     }));
     await main.waitForTimeout(1500);
     const m4 = await main.evaluate(() => document.getElementById('watchBarMembers').textContent);
+    const remoteCount = await main.evaluate(() => WATCH.room ? WATCH.room.remoteParticipants.size : 0);
     out['4_回接后成员可链接进房'] = {
       guest: g, hostBar: m4,
-      成功: g.joined && g.mode === 'share' && /共享/.test(g.sub) && /2 人|房主甲|访客/.test(m4),
+      成功: g.joined && g.mode === 'share' && /共享/.test(g.sub) && remoteCount >= 1,
     };
 
     out['附_pageerror'] = errs.slice(0, 5);
@@ -114,4 +126,10 @@ const BASE = process.argv[2] || 'http://127.0.0.1:39108';
     await browser.close().catch(() => {});
   }
   console.log(JSON.stringify(out, null, 2));
+  const pageErrors = out['附_pageerror'];
+  const hasPageErrors = Array.isArray(pageErrors) ? pageErrors.length > 0
+    : !!pageErrors && Object.values(pageErrors).some(v => Array.isArray(v) && v.length > 0);
+  if (out['异常'] || hasPageErrors || Object.values(out).some(v => v && v['成功'] === false)) {
+    process.exitCode = 1;
+  }
 })();

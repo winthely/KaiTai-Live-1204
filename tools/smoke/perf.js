@@ -6,14 +6,15 @@ const BASE = process.argv[2] || 'http://127.0.0.1:39107';
 
 (async () => {
   const browser = await chromium.launch({
-    executablePath: '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome',
+    executablePath: process.env.CHROME_PATH || '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome',
     headless: true, args: ['--no-first-run'],
   });
   const page = await (await browser.newContext()).newPage();
+  await page.addInitScript(() => localStorage.setItem('kaitai-auth-ok', 'ok'));
   const t0 = Date.now();
   await page.goto(BASE, { waitUntil: 'domcontentloaded' });
   // 首渲染 = 频道列表出现第一个 .chan 条目（源加载+解析+渲染完成）
-  await page.waitForSelector('.chan', { timeout: 30000 }).catch(() => {});
+  await page.waitForSelector('.chan', { timeout: 30000 });
   const firstChan = Date.now() - t0;
   const stats = await page.evaluate(() => ({
     chanCount: document.querySelectorAll('.chan').length,

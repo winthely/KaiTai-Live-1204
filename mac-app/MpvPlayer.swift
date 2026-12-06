@@ -425,6 +425,32 @@ final class MpvPlayerView: NSView {
         mpv_set_property_string(h, "pause", paused ? "yes" : "no")
     }
 
+    // Restricted to the exact loaded source; unknown/unseekable streams fail closed.
+    func watchPosition(expectedURL: String) -> [String: Any] {
+        guard let h = mpv, playing, gotFirstFrame,
+              let path = mpv_get_property_string(h, "path") else { return ["ok": false] }
+        defer { mpv_free(path) }
+        guard String(cString: path) == expectedURL else { return ["ok": false] }
+        var position: Double = 0, duration: Double = 0
+        var seekable: Int32 = 0, paused: Int32 = 0
+        guard mpv_get_property(h, "time-pos", MPV_FORMAT_DOUBLE, &position) >= 0,
+              mpv_get_property(h, "duration", MPV_FORMAT_DOUBLE, &duration) >= 0,
+              mpv_get_property(h, "seekable", MPV_FORMAT_FLAG, &seekable) >= 0,
+              mpv_get_property(h, "pause", MPV_FORMAT_FLAG, &paused) >= 0,
+              seekable != 0, position.isFinite, duration.isFinite,
+              position >= 0, duration > 0, position <= duration else { return ["ok": false] }
+        return ["ok": true, "seconds": position, "duration": duration, "paused": paused != 0]
+    }
+
+    func watchSeek(expectedURL: String, seconds: Double) -> Bool {
+        let state = watchPosition(expectedURL: expectedURL)
+        guard state["ok"] as? Bool == true, state["paused"] as? Bool == false,
+              let duration = state["duration"] as? Double,
+              seconds.isFinite, seconds >= 0, seconds <= duration, let h = mpv else { return false }
+        var value = seconds
+        return mpv_set_property(h, "time-pos", MPV_FORMAT_DOUBLE, &value) >= 0
+    }
+
     // MARK: 频道台标（画面右上角，IPTV 标配）
 
     private let logoView: NSImageView = {

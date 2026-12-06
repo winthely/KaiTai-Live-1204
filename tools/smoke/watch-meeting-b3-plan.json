@@ -1,0 +1,114 @@
+[
+  {
+    "id": "b3.setup",
+    "required": true
+  },
+  {
+    "id": "b3.host_share",
+    "required": true
+  },
+  {
+    "id": "b3.diagnostics",
+    "required": true
+  },
+  {
+    "id": "b3.viewer_return",
+    "required": true
+  },
+  {
+    "id": "b3.busy",
+    "required": true
+  },
+  {
+    "id": "b3.host_stop",
+    "required": true
+  },
+  {
+    "id": "b3.member_share",
+    "required": true
+  },
+  {
+    "id": "b3.old_notice",
+    "required": true
+  },
+  {
+    "id": "b3.capture_end",
+    "required": true
+  },
+  {
+    "id": "b3.poll_restart",
+    "required": true
+  },
+  {
+    "id": "b3.cancel",
+    "required": true
+  },
+  {
+    "id": "b3.gesture_order",
+    "required": true
+  },
+  {
+    "id": "b3.session_auth",
+    "required": true
+  },
+  {
+    "id": "b3.main_av",
+    "required": true
+  },
+  {
+    "id": "b3.viewer_token_failure",
+    "required": true
+  },
+  {
+    "id": "b3.state_failure",
+    "required": true
+  },
+  {
+    "id": "b3.publisher_token_failure",
+    "required": true
+  },
+  {
+    "id": "b3.relay_permission",
+    "required": true
+  },
+  {
+    "id": "b3.duplicate_share",
+    "required": true
+  },
+  {
+    "id": "b3.viewer_disconnect",
+    "required": true
+  },
+  {
+    "id": "b3.disconnect_pending",
+    "required": true
+  },
+  {
+    "id": "b3.stop_retry",
+    "required": true
+  },
+  {
+    "id": "b3.stop_unavailable",
+    "required": true
+  },
+  {
+    "id": "b3.window_close",
+    "required": true
+  },
+  {
+    "id": "b3.connection_failure",
+    "required": true
+  },
+  {
+    "id": "b3.publish_failure",
+    "required": true
+  },
+  {
+    "id": "b3.stop_failure",
+    "required": true
+  },
+  {
+    "id": "b3.cleanup",
+    "required": true
+  }
+]

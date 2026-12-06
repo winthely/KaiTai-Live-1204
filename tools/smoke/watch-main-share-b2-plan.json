@@ -1,0 +1,82 @@
+[
+  {
+    "id": "b2.setup",
+    "required": true
+  },
+  {
+    "id": "b2.main_av",
+    "required": true
+  },
+  {
+    "id": "b2.program_fixture",
+    "required": true
+  },
+  {
+    "id": "b2.host_share_member_view",
+    "required": true
+  },
+  {
+    "id": "b2.share_click_propagation",
+    "required": true
+  },
+  {
+    "id": "b2.return_and_reopen_share",
+    "required": true
+  },
+  {
+    "id": "b2.busy_releases_capture",
+    "required": true
+  },
+  {
+    "id": "b2.host_stop",
+    "required": true
+  },
+  {
+    "id": "b2.member_share_host_view",
+    "required": true
+  },
+  {
+    "id": "b2.stale_notification",
+    "required": true
+  },
+  {
+    "id": "b2.member_stop",
+    "required": true
+  },
+  {
+    "id": "b2.capture_cancel",
+    "required": true
+  },
+  {
+    "id": "b2.repeat_click",
+    "required": true
+  },
+  {
+    "id": "b2.main_media_continuity",
+    "required": true
+  },
+  {
+    "id": "b2.confirm_retry",
+    "required": true
+  },
+  {
+    "id": "b2.viewer_network_failure",
+    "required": true
+  },
+  {
+    "id": "b2.share_disconnect",
+    "required": true
+  },
+  {
+    "id": "b2.capture_ended",
+    "required": true
+  },
+  {
+    "id": "b2.stop_failure",
+    "required": true
+  },
+  {
+    "id": "b2.cleanup",
+    "required": true
+  }
+]

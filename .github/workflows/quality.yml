@@ -1,0 +1,57 @@
+name: quality
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  checks:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 11.25.0
+      - run: pnpm install --frozen-lockfile
+      - name: Syntax checks
+        run: |
+          for f in web/js/*.js web/watch-config.js tools/smoke/*.js; do node --check "$f"; done
+          python3 tools/check_inline_scripts.py
+          bash -n mac-app/build.sh scripts/release.sh tools/smoke/run-all.sh
+      - name: Room service unit tests
+        run: PYTHONDONTWRITEBYTECODE=1 python3 tools/smoke/watch_service_test.py
+      - name: Install pinned LiveKit for isolated tests
+        run: |
+          curl -fsSL https://github.com/livekit/livekit/releases/download/v1.13.11/livekit_1.13.11_linux_amd64.tar.gz -o "$RUNNER_TEMP/livekit.tar.gz"
+          echo '1e9ee90ca301e1842b2887fc77cb122759756a9c8aeb4334ee91de3325ec43fb  '"$RUNNER_TEMP/livekit.tar.gz" | sha256sum -c -
+          mkdir -p "$RUNNER_TEMP/livekit"
+          tar -xzf "$RUNNER_TEMP/livekit.tar.gz" -C "$RUNNER_TEMP/livekit"
+      - name: Isolated browser and room tests
+        env:
+          LIVEKIT_TEST_BIN: ${{ runner.temp }}/livekit/livekit-server
+          WATCH_TEST_BASE: http://127.0.0.1:39108
+          WATCH_TEST_LOG: ${{ runner.temp }}/livekit-test.log
+        run: |
+          export CHROME_PATH="$(command -v google-chrome)"
+          python3 tools/watch_test_stack.py > "$RUNNER_TEMP/watch-test.log" 2>&1 &
+          stack_pid=$!
+          trap 'kill "$stack_pid" 2>/dev/null || true' EXIT
+          for n in $(seq 1 30); do
+            if curl -fsS http://127.0.0.1:17880/ >/dev/null && curl -fsS http://127.0.0.1:17883/healthz >/dev/null; then break; fi
+            if ! kill -0 "$stack_pid" 2>/dev/null; then cat "$RUNNER_TEMP/watch-test.log"; exit 1; fi
+            sleep 1
+          done
+          curl -fsS http://127.0.0.1:17880/ >/dev/null
+          bash tools/smoke/run-all.sh --with-watch
+          node tools/smoke/watch-authority.js "$WATCH_TEST_BASE"
+          node tools/smoke/watch-existing-track.js "$WATCH_TEST_BASE"
+          node tools/smoke/watch-delegate.js "$WATCH_TEST_BASE"
+          WATCH_TEST_API=http://127.0.0.1:17883 node tools/smoke/watch-meeting.js "$WATCH_TEST_BASE"

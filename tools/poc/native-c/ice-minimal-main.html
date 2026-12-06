@@ -1,0 +1,27 @@
+<!doctype html><html><head><meta charset="utf-8"><title>本机主页面交接对照</title>
+<script src="/vendor/livekit-client.umd.js"></script></head><body>
+<input id="watchNick"><input id="watchCreatePassword"><span id="watchHint"></span>
+<script>
+var nativeBridge=window.webkit.messageHandlers.iptv;
+var WATCH={joined:false,delegated:false,room:null,shareControl:null,code:''};
+window.KAITAI_WATCH_SERVICE={enabled:true};
+async function testConnect(info){
+  const room=new LivekitClient.Room({adaptiveStream:false,dynacast:false});
+  await room.connect(info.wsUrl,info.token);
+  WATCH.room=room;WATCH.joined=true;WATCH.code=info.code;
+  WATCH.shareControl={close:async()=>{}};
+}
+async function watchCreateOrJoin(){
+  try{
+    const response=await fetch('http://127.0.0.1:17883/api/create',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({name:document.getElementById('watchNick').value,password:document.getElementById('watchCreatePassword').value,mode:'follow'})});
+    if(!response.ok)throw Error('create');const info=await response.json();WATCH.info=info;await testConnect(info);
+  }catch(e){document.getElementById('watchHint').textContent='失败：'+e.message}
+}
+async function watchDelegateToMeeting(){
+  const info=WATCH.info,old=WATCH.room;WATCH.delegated=true;WATCH.joined=false;await old.disconnect();WATCH.room=null;WATCH.shareControl=null;
+  const result=await nativeBridge.postMessage({action:'watch-win',op:'open-secure',url:location.origin+'/meeting.html',context:info});
+  if(!result?.ok)return false;
+  const timer=setInterval(async()=>{try{const status=await nativeBridge.postMessage({action:'watch-win',op:'status'});if(!status?.open){clearInterval(timer);await testConnect(info);WATCH.delegated=false;await nativeBridge.postMessage({action:'watch-win',op:'recovery',outcome:'connected'})}}catch{}},500);
+  return true;
+}
+</script></body></html>

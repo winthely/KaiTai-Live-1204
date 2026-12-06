@@ -5,7 +5,7 @@
 //       6) 屏幕共享：环境支持时 A 共享 → B 收到 screen_share 画面（不支持则跳过不判负）
 // 用法: node tools/smoke/watch-audio.js [baseURL]
 const { chromium } = require('./pw-launch.js');
-const CHROME = '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome';
+const CHROME = process.env.CHROME_PATH || '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome';
 const BASE = process.argv[2] || 'http://127.0.0.1:39107';
 const sleep = (ms) => new Promise(r => setTimeout(r, ms));
 
@@ -32,10 +32,18 @@ const sleep = (ms) => new Promise(r => setTimeout(r, ms));
       vol: document.getElementById('vol').value,
       tiles: document.querySelectorAll('.watch-tile').length,
       floatTiles: document.querySelectorAll('#watchFloat .watch-tile, #watchFilm .watch-tile').length,
+      videoTiles: Array.from(document.querySelectorAll('#watchFloat .watch-tile video, #watchFilm .watch-tile video')).map(v => ({width: v.getBoundingClientRect().width, height: v.getBoundingClientRect().height, frames: v.videoWidth})),
       barHidden: document.getElementById('watchBar').hidden,
+      startHidden: document.getElementById('watchStart').hidden,
       focusBox: !!document.querySelector('.watch-focus'),
       undoBox: !!document.querySelector('.watch-undo'),
       shareBtnHidden: document.getElementById('watchBarShare').hidden,
+      shareRoomConnected: WATCH.shareControl?.room?.state === 'connected',
+      shareVisible: !!document.querySelector('#watchSharedDisplay video') && !document.getElementById('watchSharedDisplay').hidden,
+      shareVideoWidth: document.querySelector('#watchSharedDisplay video')?.videoWidth || 0,
+      shareGeneration: document.querySelector('#watchSharedDisplay video')?.dataset.shareGeneration || '',
+      shareRemote: WATCH.shareControl?.room ? Array.from(WATCH.shareControl.room.remoteParticipants.values()).flatMap(p => pubsOf(p.videoTrackPublications)) : [],
+      mainScreen: pubsOf(room.localParticipant.videoTrackPublications).filter(p => p.source === 'screen_share'),
       localAudio: pubsOf(room.localParticipant.audioTrackPublications),
       remotes,
       canPlayback: room.canPlaybackAudio,
@@ -47,6 +55,12 @@ const sleep = (ms) => new Promise(r => setTimeout(r, ms));
     await p.goto(BASE, { waitUntil: 'domcontentloaded' });
     await p.evaluate(() => localStorage.setItem('kaitai-auth-ok', 'ok'));
     await p.reload({ waitUntil: 'domcontentloaded' });
+    await p.evaluate(() => {
+      if (window.KAITAI_WATCH_SERVICE && window.KAITAI_WATCH_SERVICE.enabled) {
+        document.getElementById('watchPassword').value = 'test-room-password';
+        document.getElementById('watchCreatePassword').value = 'test-room-password';
+      }
+    });
   }
   await sleep(2500);
 
@@ -61,6 +75,27 @@ const sleep = (ms) => new Promise(r => setTimeout(r, ms));
     return { ok: modeAfterShare === 'share' && WATCH.mode === 'follow', modeAfterShare };
   });
   R['0_发起弹层_模式卡片'] = { 详情: b0, 成功: b0.ok === true };
+
+  // 0% 表示关闭避让；非零值表示说话时保留的节目音量比例。
+  const duck = await B.evaluate(() => {
+    const video = document.getElementById('video');
+    const vol = document.getElementById('vol');
+    const oldVol = vol.value;
+    const oldPct = duckPct;
+    vol.value = '80';
+    watchDuckSetPct(0);
+    watchDuck(true);
+    const off = video.volume;
+    watchDuckSetPct(30);
+    const reduced = video.volume;
+    watchDuck(false);
+    const restored = video.volume;
+    vol.value = oldVol;
+    watchDuckSetPct(oldPct);
+    return { off, reduced, restored };
+  });
+  R['0_背景音关闭避让'] = { 详情: duck, 成功: Math.abs(duck.off - 0.8) < 0.001
+    && Math.abs(duck.reduced - 0.24) < 0.001 && Math.abs(duck.restored - 0.8) < 0.001 };
 
   // A 建房，B 加入
   await A.evaluate(() => { document.getElementById('watchBtn').click(); document.getElementById('watchNick').value = 'A'; document.getElementById('watchCreate').click(); });
@@ -117,58 +152,62 @@ const sleep = (ms) => new Promise(r => setTimeout(r, ms));
         && !!aVidB && aVidB.subscribed && aVidB.hasTrack && aVidB.attached > 0 && a5.floatTiles >= 2,
   };
 
-  // 6) 屏幕共享（点「桌面」入口；headless 下若系统不支持则跳过，不判负）；
-  //    成员端自动切到共享画面（原型「共享优先」）：放大主屏 + 可撤回 toast
+  // 6) 双 Room 共享：B 订阅当前代次并在播放区看到画面，允许返回跟随再恢复观看。
   await A.evaluate(() => document.getElementById('watchBarShare').click());
   await sleep(3000);
   const a6 = await avState(A);
-  const b6 = await avState(B);
-  const bScrA = b6.remotes[0] && b6.remotes[0].video.find(p => p.source === 'screen_share');
   if (a6.screenOn) {
-    // 6b) 自动切换 + 撤销闭环：自动放大出现 → 点「返回跟随」收起 → 手动点 tile 再放大 → 点大窗收起
-    const b6auto = { focusBox: b6.focusBox, undoBox: b6.undoBox };
-    const b6b = await B.evaluate(async () => {
-      const sleep = (ms) => new Promise(r => setTimeout(r, ms));
+    await B.waitForFunction(() => {
+      const video = document.querySelector('#watchSharedDisplay video');
+      return video && video.videoWidth > 0 && !document.getElementById('watchSharedDisplay').hidden;
+    }, null, {timeout: 15000}).catch(() => {});
+    const b6 = await avState(B);
+    const bScrA = b6.shareRemote.find(p => p.source === 'screen_share');
+    const b6b = await B.evaluate(() => {
       const undo = document.querySelector('.watch-undo button');
-      if (undo) undo.click();            // 撤销自动切换
-      await sleep(400);
-      const afterUndo = !document.querySelector('.watch-focus') && !document.querySelector('.watch-undo');
-      const tile = document.querySelector('#watchStage .watch-tile.screen');
-      if (!tile) return { ok: false, reason: 'no screen tile', afterUndo };
-      tile.click();                       // 手动放大
-      await sleep(400);
-      const box = document.querySelector('.watch-focus');
-      const focused = box && box.contains(tile) && tile.classList.contains('focused');
-      const video = tile.querySelector('video');
-      const playing = video && !video.paused;
-      box.click();
-      await sleep(400);
-      const backInStage = !document.querySelector('.watch-focus') && document.getElementById('watchStage').contains(tile);
-      return { ok: afterUndo && focused && playing && backInStage, afterUndo, focused, playing, backInStage };
+      if (!undo) return {ok: false, reason: 'no undo action'};
+      window.smokePreviousShareRoom = WATCH.shareControl.room;
+      undo.click();
+      const afterUndo = document.getElementById('watchSharedDisplay').hidden && !document.getElementById('watchBarShowShare').hidden;
+      return {ok: false, afterUndo, generation: WATCH.shareControl.authority?.generation};
     });
-    await A.evaluate(() => document.getElementById('watchBarShare').click());   // 停止共享
-    await sleep(1500);
+    if (b6b.afterUndo) {
+      await B.waitForFunction(() => WATCH.shareControl.room === null && !document.getElementById('watchBarShowShare').disabled, null, {timeout: 15000});
+      await B.click('#watchBarShowShare');
+      await B.waitForFunction(generation => {
+        const video = document.querySelector('#watchSharedDisplay video');
+        return !document.getElementById('watchSharedDisplay').hidden && video && video.videoWidth > 0 && video.dataset.shareGeneration === String(generation) && WATCH.shareControl.room !== window.smokePreviousShareRoom && WATCH.shareControl.room?.state === 'connected';
+      }, b6b.generation, {timeout: 15000});
+      b6b.reopened = true;
+      b6b.ok = true;
+    }
+    await A.evaluate(() => document.getElementById('watchBarShare').click());
+    await B.waitForFunction(() => !document.querySelector('#watchSharedDisplay video'), null, {timeout: 15000}).catch(() => {});
     const a6stop = await avState(A);
     const b6stop = await avState(B);
-    const bScrAfter = b6stop.remotes[0] && b6stop.remotes[0].video.find(p => p.source === 'screen_share');
-    R['6_屏幕共享_共享优先'] = { A_screenOn: true, B侧订阅: bScrA, 自动放大: b6auto.focusBox, 可撤回toast: b6auto.undoBox,
+    const bScrAfter = b6stop.shareRemote.find(p => p.source === 'screen_share');
+    R['6_屏幕共享_共享优先'] = { A_screenOn: true, B侧订阅: bScrA, 自动显示: b6.shareVisible,
+      画面宽度: b6.shareVideoWidth, 可撤回toast: b6.undoBox, 主会议共享轨: a6.mainScreen.length,
       停止后_A_tiles: a6stop.tiles, 停止前_A_tiles: a6.tiles, 停止后_B还订阅: !!bScrAfter,
-      成功: !!bScrA && bScrA.subscribed && bScrA.hasTrack && b6auto.focusBox && b6auto.undoBox && !bScrAfter && a6stop.tiles === a6.tiles - 1 };
-    R['7_共享tile点击放大'] = { 详情: b6b, 成功: b6b.ok === true };
+      成功: !!bScrA && bScrA.subscribed && bScrA.hasTrack && b6.shareRoomConnected && b6.shareVisible &&
+        b6.shareVideoWidth > 0 && b6.undoBox && a6.mainScreen.length === 0 && !bScrAfter &&
+        !b6stop.shareVisible && a6stop.tiles === a6.tiles };
+    R['7_共享画面返回与恢复'] = { 详情: b6b, 成功: b6b.ok === true };
   } else {
-    R['6_屏幕共享_共享优先'] = { 跳过: '当前环境不支持 getDisplayMedia（headless 无可选源）', 成功: true };
-    R['7_共享tile点击放大'] = { 跳过: '无共享可验', 成功: true };
+    R['6_屏幕共享_共享优先'] = { 跳过: '当前环境未成功开启屏幕共享', 成功: process.env.WATCH_REQUIRE_SHARE === '1' ? false : null };
+    R['7_共享画面返回与恢复'] = { 跳过: '无共享可验', 成功: process.env.WATCH_REQUIRE_SHARE === '1' ? false : null };
   }
 
   // 8) 通话条 + PiP 布局（原型第 3 屏）：条常驻、摄像头 tile 浮在 #watchFloat、
-  //    最小权限（B 的共享按钮隐藏）
+  //    房主与普通成员均可使用共享入口。
   const b8 = await avState(B);
   const a8 = await avState(A);
   R['8_通话条与PiP布局'] = {
     B: { barHidden: b8.barHidden, floatTiles: b8.floatTiles, shareBtnHidden: b8.shareBtnHidden },
     A: { barHidden: a8.barHidden, floatTiles: a8.floatTiles, shareBtnHidden: a8.shareBtnHidden },
-    成功: !b8.barHidden && b8.floatTiles >= 1 && b8.shareBtnHidden === true
-        && !a8.barHidden && a8.floatTiles >= 1 && a8.shareBtnHidden === false,
+    成功: !b8.barHidden && b8.startHidden && b8.floatTiles >= 1 && b8.shareBtnHidden === false
+        && !a8.barHidden && a8.startHidden && a8.floatTiles >= 1 && a8.shareBtnHidden === false
+        && [a8, b8].every(s => s.videoTiles.length >= 2 && s.videoTiles.every(v => v.width >= 100 && v.height >= 60 && v.frames > 0)),
   };
 
   // 收尾

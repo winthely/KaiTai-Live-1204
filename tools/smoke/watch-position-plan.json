@@ -1,0 +1,18 @@
+[
+  {"id":"setup","required":true},
+  {"id":"initial_drift","required":true},
+  {"id":"ended_member_rejoins","required":true},
+  {"id":"manual_pause_preserved","required":true},
+  {"id":"different_source","required":true},
+  {"id":"follow_off","required":true},
+  {"id":"unknown_hls_untouched","required":true},
+  {"id":"simulated_live_pdt","required":true},
+  {"id":"simulated_live_without_pdt","required":true},
+  {"id":"simulated_live_other_source","required":true},
+  {"id":"unknown_stream_warns","required":true},
+  {"id":"native_adapter_stub","required":true},
+  {"id":"return_from_share","required":true},
+  {"id":"local_live_hls","required":true},
+  {"id":"hls_native_fallback","required":true},
+  {"id":"cleanup","required":true}
+]

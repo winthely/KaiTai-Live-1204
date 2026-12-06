@@ -1,0 +1,8 @@
+{
+  "name": "kaitai-live-quality",
+  "private": true,
+  "version": "0.0.0",
+  "devDependencies": {
+    "playwright-core": "1.62.1"
+  }
+}

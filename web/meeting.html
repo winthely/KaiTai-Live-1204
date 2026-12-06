@@ -5,6 +5,8 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>开台 · 一起看</title>
 <script src="./vendor/livekit-client.umd.js"></script>
+<script src="./watch-config.js"></script>
+<script src="./js/share-control.js"></script>
 <style>
   :root{
     --win:#f6f7f9; --line:#e3e6eb; --txt:#1d2330; --sub:#8a93a5;
@@ -138,6 +140,18 @@
   .share-pop div{padding:9px 14px; font-size:13px; border-radius:6px; cursor:pointer; white-space:nowrap; color:var(--txt);}
   .share-pop div:hover{background:var(--win); color:var(--blue);}
   #toast{position:fixed; top:52px; left:50%; transform:translateX(-50%); background:rgba(0,0,0,.72); color:#fff; padding:6px 16px; border-radius:8px; font-size:13px; display:none; z-index:99;}
+  #shareSurface{position:absolute;inset:0;z-index:3;background:#11151d;display:none;}
+  #shareSurface.on{display:block;}
+  #shareSurface video{width:100%;height:100%;object-fit:contain;}
+  .stage.watching-share #cells{z-index:4;pointer-events:none;}
+  .stage.watching-share #cells .cell{pointer-events:auto;}
+  .stage.watching-share #cells .cell.is-main{inset:auto;left:auto;top:auto;right:12px;bottom:12px;width:168px;height:96px;aspect-ratio:16/9;border-radius:8px;border:1px solid var(--line);}
+  .stage.watching-share #cells .cell.is-main video{object-fit:cover;}
+  .stage.watching-share.grid #cells{display:block;padding:0;}
+  .stage.watching-share.grid #cells .cell{position:absolute;width:168px;height:96px;left:auto;right:12px;bottom:auto;}
+  .stage.watching-share.grid #cells .cell:nth-child(1){top:12px;}
+  .stage.watching-share.grid #cells .cell:nth-child(2){top:116px;}
+  #shareState{font-size:12px;color:var(--sub);}
 </style>
 </head>
 <body>
@@ -146,12 +160,14 @@
   <span class="t">开台 · 一起看</span>
   <span class="code" id="mCode" title="点击复制邀请链接"></span>
   <span class="n" id="mCount"></span>
+  <span id="shareState">共享状态：未连接</span>
   <button class="hbtn" id="mSide">隐藏侧栏</button>
 </header>
 <main>
   <div class="stage-wrap" id="stageWrap">
     <div class="stage" id="mStage">
       <div id="cells"></div>
+      <div id="shareSurface"></div>
       <div class="empty" id="mEmpty"><span class="ic">🖥</span><div id="mEmptyText">等待共享画面…</div><div class="sub" id="mEmptySub">点下方「共享」把画面推给朋友</div></div>
       <div class="sharebar" id="mShareBar"><span class="live">●</span><span id="mShareTxt">共享中</span><span class="chg" id="mShareChg">更换 ›</span></div>
       <span class="swap" id="mSwap" hidden>
@@ -170,7 +186,7 @@
     <div class="tabs"><div id="tabP" class="on">参会者</div><div id="tabC">聊天</div></div>
     <div class="pane on" id="paneP"></div>
     <div class="pane" id="paneC"></div>
-    <div class="chat-input" id="chatBox"><textarea id="mChatIn" rows="3" placeholder="说点什么…（Enter 发送，Shift+Enter 换行）"></textarea><button id="mChatSend">发送</button></div>
+    <div class="chat-input" id="chatBox"><textarea id="mChatIn" rows="3" maxlength="200" placeholder="说点什么…（Enter 发送，Shift+Enter 换行）"></textarea><button id="mChatSend">发送</button></div>
   </aside>
 </main>
 <footer>
@@ -183,6 +199,8 @@
   <button class="cb" id="bShare">
     <span class="ci" id="bShareIco"></span><span class="lb" id="bShareT">共享</span>
   </button>
+  <button class="hbtn" id="bViewShare" hidden>观看共享</button>
+  <button class="hbtn" id="bFollow" hidden>返回跟随</button>
   <button class="cb" id="bLink">
     <span class="ci" id="bLinkIco"></span><span class="lb">邀请</span>
   </button>
@@ -194,7 +212,6 @@
   </button>
 </footer>
 <div class="share-pop" id="sharePop">
-  <div data-k="app">共享开台节目画面（免选择器，直接推当前频道）</div>
   <div data-k="win">共享其他窗口…</div>
   <div data-k="desk">共享整个桌面…</div>
 </div>
@@ -212,14 +229,10 @@
  * 主画面优先级：手动点选(focus) > 屏幕共享（含本地预览）> 远端摄像头 > 本地摄像头。 */
 (function(){
 'use strict';
-const Q = new URLSearchParams(location.search);
-const CODE = (Q.get('code')||'').toUpperCase();
-const TOKEN = Q.get('token') || '';
-const WSURL = Q.get('ws') || '';
-const NICK = Q.get('nick') || '房主';
-const IS_HOST = Q.get('host') === '1';
-const KEY = Q.get('key') || '';
-const SVC = location.protocol === 'https:' ? '' : 'http://101.132.78.110:7882';
+let CODE = '', TOKEN = '', WSURL = '', NICK = '', IS_HOST = false;
+let KEY = '', HOST_KEY = '', HOST_IDENTITY = '', MEMBER_ID = '', SESSION = '';
+const CONFIG = window.KAITAI_WATCH_SERVICE || {};
+const SVC = CONFIG.enabled ? CONFIG.api : (location.protocol === 'https:' ? '' : 'http://101.132.78.110:7882');
 const bridge = (window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.iptv) || null;
 
 const $ = id => document.getElementById(id);
@@ -262,14 +275,14 @@ setIcon($('bLeaveIco'), IC.hangup);
 setIcon($('bMicIco'), IC.mic);
 setIcon($('bCamIco'), IC.cam);
 setIcon($('bShareIco'), IC.share);
-/* 原型屏幕5/全局规则：访客权限最小——不能发起共享，图标不出现 */
-if (!IS_HOST) $('bShare').style.display = 'none';
+$('bShare').disabled = true;
 
 function copyInvite(){
-  const url = 'https://watch.wusi321.top/?watch=' + CODE + (KEY ? '&key=' + KEY : '');
+  const base = CONFIG.enabled ? CONFIG.inviteBase : 'https://watch.wusi321.top/';
+  const url = base + '?watch=' + encodeURIComponent(CODE) + (KEY ? '&key=' + encodeURIComponent(KEY) : '');
   (navigator.clipboard ? navigator.clipboard.writeText(url) : Promise.reject())
     .then(()=>toast('邀请链接已复制，发给朋友即可'))
-    .catch(()=>{ prompt('复制邀请链接：', url); });
+    .catch(()=>toast('复制失败，请检查剪贴板权限'));
 }
 
 /* ===== 聊天 ===== */
@@ -528,8 +541,19 @@ async function connect(){
   room.on('dataReceived', (payload, participant) => {
     let m = null;
     try { m = JSON.parse(new TextDecoder().decode(payload)); } catch(e){ return; }
+    if (!m || typeof m !== 'object' || typeof m.t !== 'string') return;
+    if (m.t === 'chat' && (typeof m.text !== 'string' || m.text.length > 200)) return;
     const who = participant ? participant.identity : '对方';
+    if (m.t === 'bye' && CONFIG.enabled && (!HOST_IDENTITY || !participant || participant.identity !== HOST_IDENTITY)) return;
+    if (m.t === 'reqcam' && CONFIG.enabled && (!participant || participant.identity !== HOST_IDENTITY)) return;
+    if (['switch','now','position','live-position'].includes(m.t)) {
+      if (!IS_HOST && participant && participant.identity === HOST_IDENTITY && bridge)
+        bridge.postMessage({action:'watch-win', op:'receive-control', message:m}).catch(() => {});
+      return;
+    }
     if (m.t === 'chat') chatLine(who, m.text, false);
+    else if (m.t === 'share-change' && shareControl) shareControl.notify().catch(() => {});
+    else if (m.t === 'hello' && IS_HOST && bridge) bridge.postMessage({action:'watch-win', op:'need-current'}).catch(() => {});
     else if (m.t === 'bye' && !IS_HOST) { chatLine('系统','房主已离开，房间结束'); setTimeout(leaveRoom, 800); }
     else if (m.t === 'reqcam' && !IS_HOST) { toast('房主邀请你开启摄像头'); mlog('收到 reqcam'); }
   });
@@ -538,6 +562,7 @@ async function connect(){
   room.on('activeSpeakersChanged', onSpeakersChanged);
   room.on('trackSubscribed', (track, pub, participant) => {
     if (track.kind === 'audio') { track.attach(); return; }
+    if (pub && pub.source === 'screen_share') return;
     addTile(track, participant ? participant.identity : '对方', false);
   });
   room.on('trackUnsubscribed', (track) => { if (track.kind !== 'audio') removeTile(track.sid); });
@@ -549,15 +574,34 @@ async function connect(){
     mlog('本端发布 ' + pub.track.kind + '/' + pub.track.source);
   });
   room.on('localTrackUnpublished', (pub) => { if (pub && pub.track) removeTile(pub.track.sid); });
-  room.on('disconnected', () => { chatLine('系统','连接已断开'); });
+  room.on('disconnected', () => {
+    chatLine('系统','连接已断开'); traceMeetingState();
+    if (room && !closeResourcesPromise && bridge)
+      bridge.postMessage({action:'watch-win', op:'failed'}).catch(() => {});
+  });
   let ws = WSURL;
-  if (location.protocol === 'https:' && ws.indexOf('ws://') === 0)
+  if (location.protocol === 'https:' && !CONFIG.enabled && ws.indexOf('ws://') === 0)
     ws = ws.replace(/^ws:\/\/[^/]+/, 'wss://watch.wusi321.top/lk');
   await room.connect(ws, TOKEN);
+  if (room.localParticipant.identity !== NICK) {
+    await room.disconnect(); room = null; throw new Error('会议身份与成员会话不一致');
+  }
+  TOKEN = '';
+  setupShareControl();
   renderMembers();
   chatLine('系统', IS_HOST ? '房间已创建：把邀请链接发给朋友即可加入' : '已加入房间');
   room.startAudio().catch(()=>{});
+  if (IS_HOST && bridge) bridge.postMessage({action:'watch-win', op:'need-current'}).catch(() => {});
+  if (!IS_HOST) room.localParticipant.publishData(new TextEncoder().encode(JSON.stringify({t:'hello'})), {reliable:true})
+    .catch(() => toast('请求房主播放状态失败，请稍后重试'));
 }
+
+window.__meetingRelay = async message => {
+  if (!IS_HOST || !room || room.state !== 'connected' || !message ||
+      !['switch','now','position','live-position'].includes(message.t)) return false;
+  await room.localParticipant.publishData(new TextEncoder().encode(JSON.stringify(message)), {reliable:true});
+  return true;
+};
 
 /* ===== 控制 ===== */
 let micActive = false;
@@ -585,85 +629,169 @@ $('bCam').onclick = async () => {
   } catch(e){ toast('摄像头失败：' + e.message); }
 };
 
-/* 屏幕共享 */
-let shareTrack = null;
-$('bShare').onclick = (e) => {
+/* Share Room 由公共控制器持有；Main Room 只承载会议音视频和通知。 */
+let shareControl = null, shareBusy = false, shareViewing = false, viewingGeneration = null;
+let shareReleaseStatus = 'IDLE', shareStatePending = false;
+let shareTrack = null, shareEl = null, localPreview = null;
+let traceTimer = null, lastTrace = '';
+function traceMeetingState(stage = 'state') {
+  if (!bridge) return;
+  const state = shareControl && shareControl.authority;
+  const diagnostic = shareControl && [...shareControl.diagnostics].reverse().find(x =>
+    x.track_sid && state && x.generation === state.generation && x.share_room_id === state.share_room_id);
+  const payload = {action:'watch-win', op:'diagnostic', mainState:room?.state || 'none',
+    shareState:shareControl?.room?.state || 'none', generation:state?.generation,
+    trackSid:diagnostic?.track_sid, stage};
+  const signature = JSON.stringify(payload);
+  if (signature === lastTrace) return;
+  lastTrace = signature;
+  bridge.postMessage(payload).catch(() => {});
+}
+function showShare(visible) {
+  $('shareSurface').classList.toggle('on', visible);
+  $('mStage').classList.toggle('watching-share', visible);
+}
+function updateShareUI(state) {
+  const active = state && state.status === 'ACTIVE';
+  if (!active || (shareViewing && state.generation !== viewingGeneration)) {
+    shareViewing = false; viewingGeneration = null;
+    showShare(false);
+  }
+  const mine = active && state.owner_member_id === MEMBER_ID;
+  const others = room ? [...room.remoteParticipants.values()] : [];
+  const otherName = others.length === 1 ? others[0].identity : '其他成员';
+  screenOn = !!(mine && shareControl && shareControl.localStream && shareControl.localTrack && shareControl.localTrack.readyState === 'live');
+  if (mine && shareControl && shareControl.localStream) {
+    if (!localPreview) {
+      localPreview = document.createElement('video');
+      localPreview.muted = true; localPreview.autoplay = true; localPreview.playsInline = true;
+      localPreview.srcObject = shareControl.localStream;
+      $('shareSurface').appendChild(localPreview);
+      localPreview.play().catch(() => {});
+    }
+    showShare(true);
+  } else if (localPreview) {
+    localPreview.srcObject = null; localPreview.remove(); localPreview = null;
+    if (!shareViewing) showShare(false);
+  }
+  $('shareState').textContent = shareReleaseStatus === 'STOPPING' ? '共享正在停止' :
+    shareReleaseStatus === 'RELEASE_PENDING' ? '共享释放待确认' :
+    shareStatePending ? '共享状态待确认' : !state ? '共享状态：不可用' :
+    (state.status === 'IDLE' ? '共享状态：空闲' :
+     (active ? (mine ? '共享中：我' : '共享中：' + otherName) : '共享状态：' + state.status));
+  $('bShare').disabled = !shareControl || shareBusy || shareReleaseStatus !== 'IDLE';
+  $('bShare').classList.toggle('live', screenOn);
+  $('bShareT').textContent = screenOn ? '停止共享' : '共享';
+  setIcon($('bShareIco'), screenOn ? IC.shareStop : IC.share);
+  $('bViewShare').hidden = !active || mine || shareViewing;
+  $('bFollow').hidden = !shareViewing;
+  renderMembers(); renderStage();
+}
+async function notifyShare() {
+  if (!room) return;
+  try { await room.localParticipant.publishData(new TextEncoder().encode(JSON.stringify({t:'share-change'})), {reliable:true}); }
+  catch (_) { /* 状态轮询仍会查询服务端 */ }
+}
+async function shareFetch(url, options) {
+  let result;
+  for (let i = 0; i < 5; i++) {
+    result = await fetch(url, options);
+    if (!url.endsWith('/api/share/confirm') || result.status !== 409) return result;
+    const body = await result.clone().json().catch(() => ({}));
+    if (body.error !== '共享轨道尚未得到服务端确认') return result;
+    if (i < 4) await new Promise(resolve => setTimeout(resolve, 250));
+  }
+  return result;
+}
+function setupShareControl() {
+  const control = new KaiTaiShareControl.ShareController({code:CODE, sessionCredential:SESSION,
+    memberId:MEMBER_ID, mainRoom:room, sdk:LivekitClient, apiBase:SVC,
+    container:$('shareSurface'), fetch:shareFetch, retryStop:true,
+    onPending: pending => { if (shareControl === control) { shareStatePending = pending; updateShareUI(control.authority); traceMeetingState(); } },
+    onReleaseStatus: status => { if (shareControl === control) { shareReleaseStatus = status; updateShareUI(control.authority); traceMeetingState(); } },
+    onState: state => {
+      if (shareControl !== control) return;
+      updateShareUI(state);
+      traceMeetingState();
+      if (state.status === 'IDLE') control.startMonitoring();
+    },
+    onError: error => {
+      if (shareControl !== control) return;
+      traceMeetingState('share_error');
+      shareViewing = false; viewingGeneration = null; showShare(false);
+      updateShareUI(null); control.startMonitoring();
+      if (error && error.code === 'STATE_PENDING') { shareStatePending = true; updateShareUI(null); toast('共享状态待确认'); }
+      else if (error && error.code !== 'CANCELLED' && error.code !== 'STALE') toast('共享连接异常：' + error.message);
+    }});
+  shareControl = control;
+  if (!traceTimer) traceTimer = setInterval(() => traceMeetingState(), 3000);
+  control.startMonitoring();
+  control.refresh().catch(() => {});
+}
+$('bShare').onclick = e => {
   if (screenOn) { stopShare(); return; }
-  openSharePop();
-  e.stopPropagation();
+  if (!shareControl || shareBusy) return;
+  openSharePop(); e.stopPropagation();
 };
-$('mShareChg').onclick = (e) => { openSharePop(); e.stopPropagation(); };
+$('mShareChg').onclick = e => { openSharePop(); e.stopPropagation(); };
 function openSharePop(){
-  const pop = $('sharePop');
-  const r = $('bShare').getBoundingClientRect();
+  const pop = $('sharePop'), r = $('bShare').getBoundingClientRect();
   pop.style.left = Math.max(8, r.left + r.width/2 - 130) + 'px';
   pop.classList.add('on');
 }
 document.addEventListener('click', () => $('sharePop').classList.remove('on'));
-let shareEl = null;
-async function shareAppCapture() {
-  let cur = null;
-  try { cur = JSON.parse(localStorage.getItem('__kaitai_current') || 'null'); } catch (e) {}
-  if (!cur || !cur.url) { mlog('共享开台窗口：无当前频道'); return false; }
-  if (!document.createElement('video').captureStream) return false;
-  const v = document.createElement('video');
-  v.muted = true; v.playsInline = true;
-  const u = String(cur.url);
-  v.src = /^\/[^/]/.test(u) ? location.origin + u : u;
-  const ok = await new Promise((resolve) => {
-    let done = false;
-    const finish = (yes) => { if (!done) { done = true; resolve(yes); } };
-    const timer = setTimeout(() => finish(false), 6000);
-    v.addEventListener('loadeddata', () => { clearTimeout(timer); finish(v.videoWidth > 0); });
-    v.addEventListener('error', () => finish(false));
-    v.play().then(() => {
-      setTimeout(() => { if (v.videoWidth > 0) { clearTimeout(timer); finish(true); } }, 1500);
-    }).catch(() => finish(false));
-  });
-  if (!ok) { v.removeAttribute('src'); mlog('共享开台窗口：拉流失败，回退窗口选择器'); return false; }
-  const mst = v.captureStream().getVideoTracks()[0];
-  if (!mst) { v.removeAttribute('src'); return false; }
-  shareEl = v;
-  await publishShare(mst, '开台节目画面');
-  return true;
-}
-async function publishShare(mst, label) {
-  shareTrack = mst; shareLabel = label || '';
-  mst.addEventListener('ended', stopShare);
-  await room.localParticipant.publishTrack(mst, { source: 'screen_share' });
-  screenOn = true;
-  $('bShare').classList.add('live');
-  $('bShareT').textContent = '停止共享';
-  setIcon($('bShareIco'), IC.shareStop);
-  renderStage(); renderMembers();
-  toast('共享已开始（' + shareLabel + '），朋友看到的是这一路画面');
-}
-$('sharePop').addEventListener('click', async (e) => {
-  const k = e.target.dataset && e.target.dataset.k;
+$('sharePop').addEventListener('click', async e => {
+  const kind = e.target.dataset && e.target.dataset.k;
   $('sharePop').classList.remove('on');
-  if (!k || !room) return;
-  if (screenOn) await stopShare();   // 更换共享源：先停旧路
-  if (k === 'app' && await shareAppCapture()) return;
+  if (!kind || !shareControl || shareBusy || screenOn) return;
+  const control = shareControl;
+  shareBusy = true; updateShareUI(control.authority);
+  let stream;
   try {
-    const opt = { video: { displaySurface: k === 'desk' ? 'monitor' : 'window' } };
-    const stream = await navigator.mediaDevices.getDisplayMedia(opt);
-    await publishShare(stream.getVideoTracks()[0], k === 'desk' ? '整个桌面' : '应用窗口');
-  } catch(err) {
-    if (String(err.name) !== 'NotAllowedError' && String(err.name) !== 'AbortError')
-      toast('共享失败：' + err.message);
-  }
+    // 必须在用户点击的同步调用栈中启动系统选择器。
+    const selecting = navigator.mediaDevices.getDisplayMedia({video:{displaySurface:kind === 'desk' ? 'monitor' : 'window'}, audio:false});
+    stream = await selecting;
+    if (!stream.getVideoTracks()[0] || stream.getVideoTracks()[0].readyState !== 'live') throw new Error('没有可用的共享视频轨');
+    if (shareControl !== control || !room) throw new Error('会议已关闭');
+    control.capture = async () => stream;
+    await control.startShare();
+    traceMeetingState('share_start');
+    shareLabel = kind === 'desk' ? '整个屏幕' : '应用窗口';
+    renderStage();
+    await notifyShare();
+    toast('共享已开始');
+  } catch (error) {
+    if (stream) stream.getTracks().forEach(track => track.stop());
+    if (error.name !== 'NotAllowedError' && error.name !== 'AbortError') toast('共享未开启：' + error.message);
+  } finally { shareBusy = false; if (shareControl === control) updateShareUI(control.authority); }
 });
 async function stopShare(){
-  if (!screenOn) return;
-  screenOn = false; shareLabel = '';
-  try { if (shareTrack) { shareTrack.stop(); await room.localParticipant.unpublishTrack(shareTrack); } } catch(e){}
-  shareTrack = null;
-  if (shareEl) { shareEl.pause(); shareEl.removeAttribute('src'); shareEl = null; }
-  $('bShare').classList.remove('live');
-  $('bShareT').textContent = '共享';
-  setIcon($('bShareIco'), IC.share);
-  renderStage(); renderMembers();
+  if (!shareControl || shareBusy) return;
+  const control = shareControl; shareBusy = true; updateShareUI(control.authority);
+  try { await control.stop(); traceMeetingState('share_stop'); await notifyShare(); toast('共享已停止'); }
+  catch (error) { toast('停止共享失败：' + error.message); }
+  finally { shareBusy = false; if (shareControl === control) { control.startMonitoring(); control.refresh().catch(() => {}); updateShareUI(control.authority); } }
 }
+$('bViewShare').onclick = async () => {
+  const control = shareControl;
+  if (!control || shareBusy) return;
+  shareBusy = true; updateShareUI(control.authority);
+  try { await control.view(); shareViewing = true; viewingGeneration = control.authority.generation; showShare(true); traceMeetingState('share_view'); }
+  catch (error) { toast('观看共享失败：' + error.message); }
+  finally { shareBusy = false; if (shareControl === control) updateShareUI(control.authority); }
+};
+$('bFollow').onclick = async () => {
+  const control = shareControl;
+  if (!control || shareBusy) return;
+  shareBusy = true;
+  try {
+    await control.stop(); shareViewing = false; viewingGeneration = null; showShare(false);
+    control.startMonitoring(); await control.refresh();
+    if (bridge) await bridge.postMessage({action:'watch-win', op:'focus-main'});
+  }
+  catch (error) { toast('返回跟随失败：' + error.message); }
+  finally { shareBusy = false; if (shareControl === control) updateShareUI(control.authority); }
+};
 
 /* 布局菜单：胶片条 / 右侧栏 / 全宫格 */
 $('mSwap').onclick = (e) => {
@@ -719,11 +847,27 @@ $('mChatIn').addEventListener('keydown', e => {
   if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); sendChat(); }
 });
 
+/* 原生窗口正常关闭时先停止采集和共享连接，再释放主会议连接。 */
+let closeResourcesPromise = null;
+window.__meetingCloseForHandoff = () => {
+  if (closeResourcesPromise) return closeResourcesPromise;
+  closeResourcesPromise = (async () => {
+    let ok = true;
+    if (traceTimer) clearInterval(traceTimer);
+    traceTimer = null;
+    const control = shareControl; shareControl = null;
+    if (control) try { await control.close(); } catch (e) { ok = false; toast('共享清理失败：' + e.message); }
+    const oldRoom = room; room = null;
+    if (oldRoom) try { await oldRoom.disconnect(); } catch (e) { ok = false; }
+    heartbeat(false);
+    return ok;
+  })();
+  return closeResourcesPromise;
+};
 /* 离开：广播 bye → 断开 → 通知原生关窗 */
 async function leaveRoom(){
-  try { room && room.localParticipant.publishData(new TextEncoder().encode(JSON.stringify({ t:'bye' })), { reliable:true }); } catch(e){}
-  try { room && room.disconnect(); } catch(e){}
-  heartbeat(false);
+  try { if (room && IS_HOST) await room.localParticipant.publishData(new TextEncoder().encode(JSON.stringify({ t:'bye' })), { reliable:true }); } catch(e){}
+  await window.__meetingCloseForHandoff();
   if (bridge) { try { await bridge.postMessage({ action:'watch-win', op:'close' }); } catch(e){} }
   window.close();
 }
@@ -731,14 +875,17 @@ $('bLeave').onclick = leaveRoom;
 
 /* 会议窗口心跳：主程序轮询 /api/room 据此判断窗口是否还活着 */
 function heartbeat(open){
+  if (!IS_HOST || !HOST_KEY) return;
   try {
     fetch(SVC + '/api/meeting', { method:'POST', headers:{'Content-Type':'application/json'},
-      body: JSON.stringify({ code: CODE, open, name: NICK }), keepalive: !open });
+      body: JSON.stringify({ code: CODE, open, name: NICK, hostKey: HOST_KEY }), keepalive: !open });
   } catch(e){}
 }
-heartbeat(true);
-setInterval(() => heartbeat(true), 3000);
-window.addEventListener('pagehide', () => heartbeat(false));
+window.addEventListener('pagehide', () => {
+  heartbeat(false);
+  if (shareControl) shareControl.close().catch(() => {});
+  if (room) room.disconnect();
+});
 
 document.addEventListener('keydown', e => {
   if (e.key === 'Escape') { $('sharePop').classList.remove('on'); $('layPop').classList.remove('on'); }
@@ -764,19 +911,29 @@ setInterval(() => {
 
 /* 测试/诊断钩子：冒烟脚本用来观察渲染状态（不影响功能） */
 window.__meet = {
+  diagnostics: () => shareControl ? shareControl.diagnostics.map(entry => ({...entry})) : [],
   tracks: () => Object.keys(tracks).map(k => ({
     sid: k, source: tracks[k].source, isLocal: tracks[k].isLocal,
     main: tracks[k].cell.classList.contains('is-main'),
     rect: (r => [r.x | 0, r.y | 0, r.width | 0, r.height | 0])(tracks[k].cell.getBoundingClientRect()),
   })),
-  state: () => ({ micOn, camOn, screenOn, layout, focus: focusSid, shareLabel, appCapture: !!shareEl, speaking: Array.from(speakers) }),
+  state: () => ({ micOn, camOn, screenOn, layout, focus: focusSid, shareLabel, appCapture: !!shareEl, speaking: Array.from(speakers),
+    main: room && room.state, share: shareControl && shareControl.room && shareControl.room.state,
+    authority: shareControl && shareControl.authority, viewing: shareViewing,
+    release: shareReleaseStatus, statePending: shareStatePending }),
   setLayout: l => { layout = l; renderStage(); },
-  /* 冒烟脚本用：模拟访客发起共享（UI 已按原型隐藏访客共享按钮，协议能力保留） */
+  /* 冒烟脚本仍需明确提供可采集媒体。 */
   debugShare: async (label) => {
     const stream = await navigator.mediaDevices.getDisplayMedia({ video: true });
-    await publishShare(stream.getVideoTracks()[0], label || '应用窗口');
+    if (!shareControl) { stream.getTracks().forEach(t => t.stop()); throw new Error('会话尚未就绪'); }
+    shareControl.capture = async () => stream;
+    try { await shareControl.startShare(); await notifyShare(); }
+    catch (e) { stream.getTracks().forEach(t => t.stop()); throw e; }
   },
   debugStop: () => stopShare(),
+  debugNotify: generation => room.localParticipant.publishData(
+    new TextEncoder().encode(JSON.stringify({t:'share-change', generation})), {reliable:true}),
+  debugDisconnectShare: () => shareControl && shareControl.room && shareControl.room.disconnect(),
 };
 
 /* 错误与关键事件上报：真机问题靠 tick.log 定位 */
@@ -787,12 +944,31 @@ window.addEventListener('error', e => mlog('error: ' + e.message + ' @' + (e.fil
 window.addEventListener('unhandledrejection', e => mlog('rejection: ' + (e.reason && e.reason.message || e.reason)));
 
 setupFullscreen();
-if (!CODE || !TOKEN) {
-  $('mEmptyText').textContent = '缺少房间参数（code/token）';
-  $('mEmptySub').textContent = '';
-} else {
-  connect().catch(e => { toast('进房失败：' + e.message); $('mEmptyText').textContent = '进房失败：' + e.message; $('mEmptySub').textContent=''; });
+async function bootstrap() {
+  if (!bridge || !CONFIG.enabled || location.search || location.hash) throw new Error('缺少安全窗口交接');
+  const ctx = await bridge.postMessage({action:'watch-win', op:'consume-session'});
+  if (!ctx || typeof ctx.code !== 'string' || typeof ctx.sessionCredential !== 'string' ||
+      typeof ctx.token !== 'string' || typeof ctx.wsUrl !== 'string') throw new Error('会话交接无效');
+  const response = await fetch(SVC + '/api/session?code=' + encodeURIComponent(ctx.code), {
+    headers:{Authorization:'Bearer ' + ctx.sessionCredential}, cache:'no-store'});
+  if (!response.ok) throw new Error('成员会话验证失败');
+  const session = await response.json();
+  if (session.code !== ctx.code || session.memberId !== ctx.memberId || session.sessionId !== ctx.sessionId ||
+      !['host','member'].includes(session.role) || typeof session.identity !== 'string' ||
+      typeof session.hostIdentity !== 'string') throw new Error('成员会话与窗口交接不一致');
+  CODE = session.code; MEMBER_ID = session.memberId; SESSION = ctx.sessionCredential;
+  TOKEN = ctx.token; WSURL = ctx.wsUrl; NICK = session.identity;
+  IS_HOST = session.role === 'host'; HOST_IDENTITY = session.hostIdentity;
+  KEY = typeof ctx.key === 'string' ? ctx.key : '';
+  HOST_KEY = IS_HOST && typeof ctx.hostKey === 'string' ? ctx.hostKey : '';
+  $('mCode').textContent = '房间 ' + CODE;
+  await connect();
+  await bridge.postMessage({action:'watch-win', op:'ready', mainState:'connected'});
+  traceMeetingState();
+  heartbeat(true);
+  setInterval(() => heartbeat(true), 3000);
 }
+bootstrap().catch(e => { toast('进房失败：' + e.message); $('mEmptyText').textContent = '进房失败：' + e.message; $('mEmptySub').textContent=''; if (bridge) bridge.postMessage({action:'watch-win', op:'failed'}).catch(() => {}); });
 })();
 </script>
 </body>

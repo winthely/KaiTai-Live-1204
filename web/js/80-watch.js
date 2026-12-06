@@ -44,9 +44,10 @@ setupHeaderHitTest();
 const WATCH = {
   // 公网托管版（https://watch.wusi321.top）走同源 nginx 反代 /api → watch-svc，
   // 避开 https 页面调 http 接口的 mixed content；App/本地环境仍直连 ECS http 接口
-  api: location.protocol === 'https:' ? '' : 'http://101.132.78.110:7882',
-  joined: false, isHost: false, room: null,
-  code: '', identity: '', micOn: false,
+  api: window.KAITAI_WATCH_SERVICE && window.KAITAI_WATCH_SERVICE.enabled
+    ? window.KAITAI_WATCH_SERVICE.api : (location.protocol === 'https:' ? '' : 'http://101.132.78.110:7882'),
+  joined: false, connecting: false, isHost: false, room: null,
+  code: '', identity: '', hostIdentity: '', micOn: false,
   camOn: false, screenOn: false,
   tiles: {},           // trackSid → 视频小窗元素（本端+远端统一管）
   screenTrack: null,   // 当前共享的本地视频轨（停止时用）
@@ -55,9 +56,13 @@ const WATCH = {
   followName: '', followUrl: '', autoFollow: true,   // 成员侧：房主在看什么 + 是否自动跟上
   mode: 'follow',        // 房间模式：follow=跟随切台 / share=屏幕共享（服务端权威）
   delegated: false,      // 共享模式：房间连接已交给独立会议窗口，本机只保留回接信息
-  _token: '', _ws: '',   // 最近一次进房凭证（弹会议窗口时直接复用，省一次 /api/resume）
+  _token: '', _ws: '', _hostKey: '',   // 房主凭证仅用于新服务，不放进邀请链接
+  _session: null,
+  shareControl: null, shareMemberId: '', sharePending: false, shareViewPending: null,
 };
 let watchMeetingTimer = 0;   // 会议窗口存活的轮询定时器
+let watchMeetingStartedAt = 0, watchMeetingHeartbeatSeen = false;
+let watchDelegating = false;
 
 /* 房间模式文案：跟随=房主切台全员跟随；共享=房主推画面全员观看（原型屏3/4） */
 function watchUpdateModeSub() {
@@ -74,7 +79,11 @@ async function watchApi(path, body) {
     body: JSON.stringify(body),
   });
   const j = await r.json().catch(() => ({}));
-  if (!r.ok) throw new Error(j.error || ('HTTP ' + r.status));
+  if (!r.ok) {
+    const error = new Error(j.error || ('HTTP ' + r.status));
+    error.status = r.status;
+    throw error;
+  }
   return j;
 }
 
@@ -91,20 +100,174 @@ function watchChatLine(from, text, mine) {
 
 function watchSendRaw(obj) {
   const room = WATCH.room;
-  if (!room) return;
+  if (!room && WATCH.delegated && nativeBridge && WATCH.isHost &&
+      ['switch', 'now', 'position', 'live-position'].includes(obj.t)) {
+    return nativeBridge.postMessage({action:'watch-win', op:'relay', message:obj}).then(result => {
+      if (!result || !result.ok) throw new Error('会议窗口未接收播放控制');
+    });
+  }
+  if (!room) return Promise.reject(new Error('房间未连接'));
   try {
-    room.localParticipant.publishData(new TextEncoder().encode(JSON.stringify(obj)), { reliable: true });
-  } catch (e) {}
+    return room.localParticipant.publishData(new TextEncoder().encode(JSON.stringify(obj)), { reliable: true });
+  } catch (e) { return Promise.reject(e); }
+}
+
+// Progress correction requires a comparable source and explicit timing data;
+// never infer a live programme time from duration or channel name alone.
+let watchPositionTimer = null, watchPositionSequence = 0, watchLastPositionSequence = -1, watchPositionSending = false, watchLiveNoticeKey = '';
+function watchKnownFileVod(url) {
+  return /\.(?:mp4|m4v|webm|mov)(?:[?#]|$)/i.test(url || '');
+}
+function watchHlsDetails() {
+  const hls = state.hls;
+  return hls && hls.levels && hls.levels[hls.currentLevel] && hls.levels[hls.currentLevel].details;
+}
+function watchLiveProgramTime(details, position) {
+  if (!details || details.live !== true || !details.hasProgramDateTime || !Array.isArray(details.fragments)) return null;
+  for (const frag of details.fragments) {
+    if (!frag || !Number.isFinite(frag.start) || !Number.isFinite(frag.duration) || frag.duration <= 0 ||
+        !Number.isFinite(frag.programDateTime)) continue;
+    if (position >= frag.start && position < frag.start + frag.duration)
+      return frag.programDateTime + (position - frag.start) * 1000;
+  }
+  return null;
+}
+function watchLivePositionForTime(details, programTime) {
+  if (!details || details.live !== true || !details.hasProgramDateTime || !Array.isArray(details.fragments)) return null;
+  for (const frag of details.fragments) {
+    if (!frag || !Number.isFinite(frag.start) || !Number.isFinite(frag.duration) || frag.duration <= 0 ||
+        !Number.isFinite(frag.programDateTime)) continue;
+    const offset = (programTime - frag.programDateTime) / 1000;
+    if (offset >= 0 && offset < frag.duration) return frag.start + offset;
+  }
+  return null;
+}
+function watchLiveNotice(key) {
+  if (watchLiveNoticeKey === key) return;
+  watchLiveNoticeKey = key;
+  toast('当前线路暂无法确认相同节目时间，播放进度可能不同步');
+}
+function watchBrowserVodPosition(allowEnded = false) {
+  const video = $('video');
+  if (mpvOn || !state.current || !video || (video.paused && !(allowEnded && video.ended)) || video.readyState < 1 ||
+      !Number.isFinite(video.duration) || video.duration <= 0 || !video.seekable.length) return null;
+  const url = state.current.url || '';
+  if (/\.m3u8(?:[?#]|$)/i.test(url)) {
+    const details = watchHlsDetails();
+    if (!details || details.live !== false) return null;
+  } else if (!watchKnownFileVod(url)) return null;
+  return video;
+}
+async function watchBroadcastPosition() {
+  if (watchPositionSending || !(WATCH.joined || WATCH.delegated) || !WATCH.isHost || !state.current ||
+      !(window.KAITAI_WATCH_SERVICE && window.KAITAI_WATCH_SERVICE.enabled)) return;
+  const source = state.current, room = WATCH.room;
+  watchPositionSending = true;
+  try {
+    const isHls = /\.m3u8(?:[?#]|$)/i.test(source.url || '');
+    if (isHls) {
+      const video = $('video'), details = mpvOn ? null : watchHlsDetails();
+      if (mpvOn || (video && !video.paused && video.readyState >= 2 && (!details || details.live === true))) {
+        const programTime = !mpvOn && details ? watchLiveProgramTime(details, video.currentTime) : null;
+        if ((WATCH.joined || WATCH.delegated) && WATCH.isHost && WATCH.room === room && state.current === source)
+          await watchSendRaw({t:'live-position',channel:source.name,url:source.url,
+            available:programTime !== null,programTime,sequence:++watchPositionSequence});
+        return;
+      }
+    }
+    if (!isHls && !watchKnownFileVod(source.url)) {
+      await watchSendRaw({t:'live-position',channel:source.name,url:source.url,
+        available:false,programTime:null,sequence:++watchPositionSequence});
+      return;
+    }
+    let seconds;
+    if (mpvOn) {
+      if (!watchKnownFileVod(source.url)) return;
+      const result = await mpvCall('watch-position', {url:resolvePlayUrl(source.url)});
+      if (!result || !result.ok || result.paused) return;
+      seconds = result.seconds;
+    } else {
+      const video = watchBrowserVodPosition();
+      if (!video) return;
+      seconds = video.currentTime;
+    }
+    if (!(WATCH.joined || WATCH.delegated) || !WATCH.isHost || WATCH.room !== room || state.current !== source || !Number.isFinite(seconds)) return;
+    await watchSendRaw({t:'position', channel:source.name, url:source.url,
+      seconds, sequence:++watchPositionSequence});
+  } catch (_) { /* the next periodic update retries */ }
+  finally { watchPositionSending = false; }
+}
+function watchApplyLivePosition(m) {
+  if (!(WATCH.joined || WATCH.delegated) || WATCH.isHost || !WATCH.autoFollow || !$('watchSharedDisplay').hidden || !state.current ||
+      typeof m.channel !== 'string' || !m.channel || normName(m.channel) !== normName(state.current.name) ||
+      typeof m.url !== 'string' || typeof m.available !== 'boolean' ||
+      !Number.isSafeInteger(m.sequence) || m.sequence <= watchLastPositionSequence) return;
+  if (m.available && !Number.isFinite(m.programTime)) return;
+  watchLastPositionSequence = m.sequence;
+  if (m.url !== state.current.url || !m.available || mpvOn) { watchLiveNotice(state.current.url); return; }
+  const video = $('video'), details = watchHlsDetails();
+  if (!video || video.paused || video.readyState < 2 || !video.seekable.length) return;
+  const target = watchLivePositionForTime(details, m.programTime);
+  if (target === null || target < video.seekable.start(0) || target > video.seekable.end(video.seekable.length - 1)) {
+    watchLiveNotice(state.current.url); return;
+  }
+  watchLiveNoticeKey = '';
+  if (Math.abs(video.currentTime - target) < 2) return;
+  try { video.currentTime = target; } catch (_) { watchLiveNotice(state.current.url); }
+}
+async function watchApplyPosition(m) {
+  if (!(WATCH.joined || WATCH.delegated) || WATCH.isHost || !WATCH.autoFollow ||
+      !$('watchSharedDisplay').hidden || !state.current ||
+      m.channel !== state.current.name || m.url !== state.current.url ||
+      !Number.isSafeInteger(m.sequence) || m.sequence <= watchLastPositionSequence ||
+      !Number.isFinite(m.seconds) || m.seconds < 0) return;
+  watchLastPositionSequence = m.sequence;
+  const source = state.current, room = WATCH.room;
+  if (mpvOn) {
+    if (!watchKnownFileVod(source.url)) return;
+    const url = resolvePlayUrl(source.url);
+    const result = await mpvCall('watch-position', {url});
+    if (!result || !result.ok || result.paused || !Number.isFinite(result.seconds) ||
+        !Number.isFinite(result.duration) || m.seconds > result.duration ||
+        Math.abs(result.seconds - m.seconds) < 2 || WATCH.room !== room || state.current !== source ||
+        !(WATCH.joined || WATCH.delegated) || !WATCH.autoFollow || !$('watchSharedDisplay').hidden ||
+        m.sequence !== watchLastPositionSequence) return;
+    await mpvCall('watch-seek', {url, seconds:m.seconds});
+    return;
+  }
+  const video = watchBrowserVodPosition(true);
+  if (!video) return;
+  const end = video.seekable.end(video.seekable.length - 1);
+  const start = video.seekable.start(0);
+  if (m.seconds < start || m.seconds > end) return;
+  const wasEnded = video.ended;
+  if (!wasEnded && Math.abs(video.currentTime - m.seconds) < 2) return;
+  try {
+    video.currentTime = m.seconds;
+    if (wasEnded) video.play().catch(() => toast('点一下播放以继续跟随房主'));
+  } catch (_) { /* the source may cease to be seekable */ }
 }
 
 /* 房主切台广播：playChannel 挂钩（跟随者收到后按名字找到频道播放）。
    带 url 是为了让成员优先用「房主同款线路」——同名频道聚合了多条线路，
    成员本地第一条线路可能已失效（地域/运营商差异），对齐房主线可播率最高 */
 function watchBroadcastSwitch(name) {
-  if (WATCH.joined && WATCH.isHost) {
-    watchSendRaw({ t: 'switch', channel: name, url: state.current ? state.current.url : '' });
+  if ((WATCH.joined || WATCH.delegated) && WATCH.isHost) {
+    watchSendRaw({ t: 'switch', channel: name, url: state.current ? state.current.url : '' })
+      .catch(e => toast('切台同步失败：' + e.message));
   }
 }
+window.__watchMeetingControl = function (message) {
+  if (!WATCH.delegated || WATCH.isHost || !message || typeof message !== 'object') return false;
+  if (message.t === 'switch' || message.t === 'now') {
+    if (typeof message.channel !== 'string' || message.channel.length > 256 ||
+        (message.url != null && (typeof message.url !== 'string' || message.url.length > 4096))) return false;
+    watchFollowSwitch(message.channel, message.url || '');
+  } else if (message.t === 'position') watchApplyPosition(message).catch(() => {});
+  else if (message.t === 'live-position') watchApplyLivePosition(message);
+  else return false;
+  return true;
+};
 /* 同名频道候选线路：跨聚合 entry 按 normName 收集（与 renderSrcSwitch 同配方） */
 function watchCandidates(name) {
   return state.aggregated
@@ -235,22 +398,26 @@ function watchToggleAutoFollow() {
   toast(WATCH.autoFollow ? '自动跟随已开（房主切台你会跟着切）' : '自动跟随已关（切台只提示，不打扰你选台）');
 }
 
-function watchSetRoomUI(on) {
+function watchSetRoomUI(on, resetMedia = true) {
   $('watchLobby').hidden = on;
   $('watchRoom').hidden = !on;
-  const dm = $('watchMic');
-  if (dm) { dm.textContent = '开麦克风'; dm.classList.toggle('on', false); }
-  WATCH.micOn = false;
-  const camBtn = $('watchCam');
-  if (camBtn) { camBtn.textContent = '开摄像头'; camBtn.classList.toggle('on', false); }
-  WATCH.camOn = false; WATCH.screenOn = false;
-  WATCH.screenTrack = null; WATCH.shareEl = null; WATCH.shareKind = '';
-  watchUpdateShareButtons();
-  watchClearTiles();
+  if (resetMedia) {
+    const dm = $('watchMic');
+    if (dm) { dm.textContent = '开麦克风'; dm.classList.toggle('on', false); }
+    WATCH.micOn = false;
+    const camBtn = $('watchCam');
+    if (camBtn) { camBtn.textContent = '开摄像头'; camBtn.classList.toggle('on', false); }
+    WATCH.camOn = false; WATCH.screenOn = false;
+    WATCH.screenTrack = null; WATCH.shareEl = null; WATCH.shareKind = '';
+    watchUpdateShareButtons();
+    watchClearTiles();
+  }
   watchSyncBar();
   // 通话条 / PiP 浮层随房间状态显隐（原型第 3 屏：通话是伴随态，不占页面）
   const bar = $('watchBar');
   if (bar) bar.hidden = !on;
+  const start = $('watchStart');
+  if (start) start.hidden = on;
   if (!on) {
     const fl = $('watchFloat');
     if (fl) { fl.innerHTML = ''; fl.hidden = true; }
@@ -284,7 +451,8 @@ function watchSyncBar() {
     const active = WATCH.screenOn;
     share.textContent = active ? '■ 停止共享' : '🖥 共享';
     share.classList.toggle('on', active);
-    share.hidden = !WATCH.isHost;   // 最小权限：只有房主能发起共享
+    share.hidden = false;
+    share.disabled = !WATCH.shareControl || WATCH.sharePending;
   }
   if (mic) { mic.hidden = false; mic.textContent = WATCH.micOn ? '🎙 关麦' : '🎙 开麦'; mic.classList.toggle('on', WATCH.micOn); }
   if (cam) { cam.hidden = false; cam.textContent = WATCH.camOn ? '📷 关' : '📷'; cam.classList.toggle('on', WATCH.camOn); }
@@ -424,7 +592,7 @@ function watchDuck(on) {
 /* 用户拖音量滑杆时也保持避让比例（override：改完滑杆立即按新基准重算） */
 function applyWatchDuck() {
   const base = parseInt(($('vol') && $('vol').value) || '100', 10);
-  const v = watchDucked ? Math.round(base * duckPct / 100) : base;
+  const v = watchDucked && duckPct > 0 ? Math.round(base * duckPct / 100) : base;
   if (mpvOn) mpvCall('volume', { value: v });
   const video = $('video');
   if (video) video.volume = v / 100;
@@ -530,17 +698,27 @@ function watchClearTiles() {
 }
 
 function watchReset(msg) {
+  clearInterval(watchPositionTimer); watchPositionTimer = null;
+  watchPositionSequence = 0; watchLastPositionSequence = -1; watchLiveNoticeKey = '';
+  const shareControl = WATCH.shareControl;
+  WATCH.shareControl = null;
+  WATCH.shareMemberId = '';
+  WATCH.shareViewPending = null;
+  watchSharedSuppressed = false;
+  watchSuppressedGeneration = null;
+  if (shareControl) shareControl.close().catch(e => toast('共享清理失败：' + e.message));
   try { WATCH.room && WATCH.room.disconnect(); } catch (e) {}
-  watchStopShare().catch(() => {});   // 离房时停掉共享采集
   watchStopMicTest(); watchStopCamTest();
   watchUnfocus();
   watchFocusAutoSid = ''; watchProgramAutoPaused = false;
   if (watchUndoBox) { watchUndoBox.remove(); watchUndoBox = null; }
   clearTimeout(watchUndoTimer);
   WATCH.joined = false; WATCH.isHost = false; WATCH.room = null;
-  WATCH.code = ''; WATCH.identity = ''; WATCH.micOn = false;
+  WATCH.code = ''; WATCH.identity = ''; WATCH.hostIdentity = ''; WATCH.micOn = false;
   WATCH.followName = ''; WATCH.followUrl = '';   // 离开房间即脱离跟随
-  WATCH._key = ''; WATCH.e2eeOn = false;
+  WATCH._key = ''; WATCH._hostKey = ''; WATCH.e2eeOn = false;
+  WATCH._session = null;
+  watchRefreshInvite();
   WATCH.delegated = false; clearTimeout(watchMeetingTimer);
   watchDucked = false; applyWatchDuck();   // 退出房间恢复背景音
   watchSetRoomUI(false);
@@ -557,23 +735,44 @@ function watchHostNick() {
 }
 
 async function watchDelegateToMeeting() {
-  if (!nativeBridge || !WATCH.code || !WATCH._token) return false;
-  await watchStopShare().catch(() => {});   // 让位前停掉本机采集，避免两路同名轨
-  const url = location.origin + '/meeting.html?code=' + WATCH.code
-    + '&token=' + encodeURIComponent(WATCH._token)
-    + '&ws=' + encodeURIComponent(WATCH._ws)
-    + '&nick=' + encodeURIComponent(watchHostNick())
-    + '&host=1&key=' + encodeURIComponent(WATCH._key);
-  try {
-    await nativeBridge.postMessage({ action: 'watch-win', op: 'open', url });
-  } catch (e) {
-    toast('会议窗口打开失败：' + e.message);
+  if (watchDelegating) return false;
+  if (!nativeBridge || !WATCH.code || !WATCH._token || !WATCH._session || !WATCH.shareControl) {
+    toast('当前房间缺少安全会话，无法打开会议窗口');
     return false;
   }
-  WATCH.delegated = true;
-  WATCH.joined = false;   // 先摘旗再断开，避免 disconnected 回调触发 watchReset
-  try { WATCH.room && WATCH.room.disconnect(); } catch (e) {}
-  WATCH.room = null;
+  if (WATCH.sharePending || WATCH.shareControl.starting || WATCH.shareControl.stopping) {
+    toast('共享操作尚未完成，请稍后再打开会议窗口');
+    return false;
+  }
+  const info = { ...WATCH._session, code: WATCH.code, token: WATCH._token, wsUrl: WATCH._ws,
+    key: WATCH._key, hostKey: WATCH._hostKey, mode: WATCH.mode, isHost: WATCH.isHost,
+    hostIdentity: WATCH.hostIdentity };
+  const oldControl = WATCH.shareControl;
+  const oldRoom = WATCH.room;
+  watchDelegating = true;
+  try {
+    await oldControl.close();
+    WATCH.shareControl = null;
+    WATCH.delegated = true;
+    WATCH.joined = false;
+    await oldRoom.disconnect();
+    WATCH.room = null;
+    const result = await nativeBridge.postMessage({ action: 'watch-win', op: 'open-secure',
+      url: location.origin + '/meeting.html', context: info });
+    if (!result || !result.ok) throw new Error('原生窗口未接受交接');
+  } catch (e) {
+    if (!WATCH.joined) {
+      try { await watchConnect(info); WATCH.delegated = false; }
+      catch (resumeError) { watchDelegating = false; toast('会议窗口打开失败，回接房间失败：' + resumeError.message); return false; }
+    } else if (WATCH.shareControl === oldControl && oldControl.closed) {
+      watchSetupShareControl(info, oldRoom);
+    }
+    toast('会议窗口打开失败：' + e.message);
+    watchDelegating = false;
+    return false;
+  }
+  watchMeetingStartedAt = Date.now();
+  watchMeetingHeartbeatSeen = false;
   WATCH.micOn = false; WATCH.camOn = false; WATCH.screenOn = false;
   watchClearTiles();
   watchUnfocus(); watchFocusAutoSid = ''; watchProgramAutoPaused = false;
@@ -582,6 +781,7 @@ async function watchDelegateToMeeting() {
   watchSyncBar();
   toast('已弹出「一起看」窗口，节目继续在这里播');
   watchPollMeeting();
+  watchDelegating = false;
   return true;
 }
 
@@ -589,7 +789,7 @@ async function watchDelegateToMeeting() {
 async function watchUpgradeToShare() {
   if (!WATCH.isHost || !WATCH.code) return;
   try {
-    await watchApi('/api/mode', { code: WATCH.code, key: WATCH._key, mode: 'share' });
+    await watchApi('/api/mode', { code: WATCH.code, key: WATCH._key, hostKey: WATCH._hostKey, mode: 'share' });
   } catch (e) {
     toast('切换共享模式失败：' + e.message);
     return;
@@ -604,22 +804,32 @@ async function watchPollMeeting() {
   watchMeetingTimer = setTimeout(async () => {
     if (!WATCH.delegated || !WATCH.code) return;
     try {
-      const r = await fetch(WATCH.api + '/api/room?code=' + WATCH.code).then(x => x.json());
-      const alive = r.meeting && (Date.now() / 1000 - r.meeting < 10);
-      if (alive) { watchPollMeeting(); return; }
+      const status = await nativeBridge.postMessage({action:'watch-win', op:'status'});
+      const alive = !!(status && status.open);
+      if (alive) { watchMeetingHeartbeatSeen = true; watchPollMeeting(); return; }
+      // 原生窗口启动和首次心跳可能晚于第一轮轮询；先等待，再判断窗口是否关闭。
+      if (!watchMeetingHeartbeatSeen && Date.now() - watchMeetingStartedAt < 12000) { watchPollMeeting(); return; }
       // 会议窗口已关：房主回接（/api/resume 校验密钥+房主昵称后发房主 token）
-      const info = await watchApi('/api/resume', { code: WATCH.code, key: WATCH._key, name: watchHostNick() });
-      WATCH.delegated = false;
+      const info = WATCH.isHost
+        ? await watchApi('/api/resume', { code: WATCH.code, key: WATCH._key, hostKey: WATCH._hostKey, name: watchHostNick() })
+        : {...WATCH._session, code: WATCH.code, token: WATCH._token, wsUrl: WATCH._ws,
+           key: WATCH._key, mode: WATCH.mode, isHost: false, hostIdentity: WATCH.hostIdentity};
+      if (!info.sessionCredential || !info.token) throw new Error('成员会话不可用，请重新加入房间');
       await watchConnect(info);
+      WATCH.delegated = false;
+      watchSyncBar();
+      nativeBridge.postMessage({action:'watch-win', op:'recovery', outcome:'connected'}).catch(() => {});
       toast('已回接房间（会议窗口已关闭）');
     } catch (e) {
-      if (/密钥|回接|房间不存在/.test(e.message || '')) {
+      if (e.status === 403 || e.status === 404) {
         // 密钥已被撤销/不匹配：放弃回接，避免无限轮询
         WATCH.delegated = false;
         watchSyncBar();
-        toast('会议窗口已关闭，但邀请密钥已失效，请离开房间重新创建');
+        nativeBridge.postMessage({action:'watch-win', op:'recovery', outcome:'rejoin_required'}).catch(() => {});
+        toast('会议窗口已关闭，但房间或房主凭证已失效，请离开房间重新创建');
         return;
       }
+      nativeBridge.postMessage({action:'watch-win', op:'recovery', outcome:'retrying'}).catch(() => {});
       watchPollMeeting();   // 网络抖动：下一轮再试
     }
   }, 2000);
@@ -639,29 +849,44 @@ async function watchConnect(info) {
   }
   const room = new LivekitClient.Room(roomOpts);
   WATCH.room = room;
+  WATCH.hostIdentity = info.hostIdentity || '';
+  WATCH.isHost = !!info.isHost;
   WATCH.e2eeOn = !!roomOpts.e2ee;
   room.on('dataReceived', (payload, participant) => {
     let m = null;
     try { m = JSON.parse(new TextDecoder().decode(payload)); } catch (e) { return; }
+    if (!m || typeof m !== 'object' || typeof m.t !== 'string') return;
+    if (m.t === 'chat' && (typeof m.text !== 'string' || m.text.length > 200)) return;
+    if ((m.t === 'switch' || m.t === 'now') &&
+        (typeof m.channel !== 'string' || m.channel.length > 256 || (m.url != null && (typeof m.url !== 'string' || m.url.length > 4096)))) return;
     const who = participant ? participant.identity : '对方';
+    const isControl = m.t === 'switch' || m.t === 'now' || m.t === 'bye' || m.t === 'position' || m.t === 'live-position';
+    if (isControl && window.KAITAI_WATCH_SERVICE && window.KAITAI_WATCH_SERVICE.enabled
+        && (!WATCH.hostIdentity || !participant || participant.identity !== WATCH.hostIdentity)) return;
     if (m.t === 'chat') watchChatLine(who, m.text, false);
     else if ((m.t === 'switch' || m.t === 'now') && !WATCH.isHost) watchFollowSwitch(m.channel, m.url || '');
+    else if (m.t === 'position' && !WATCH.isHost && window.KAITAI_WATCH_SERVICE && window.KAITAI_WATCH_SERVICE.enabled) watchApplyPosition(m).catch(() => {});
+    else if (m.t === 'live-position' && !WATCH.isHost && window.KAITAI_WATCH_SERVICE && window.KAITAI_WATCH_SERVICE.enabled) watchApplyLivePosition(m);
     else if (m.t === 'hello' && WATCH.isHost && state.current) {
       // 成员进房握手：成员连上后主动打招呼，房主应答当前频道+线路。
       // 比 participantConnected 盲推可靠——发数据时双方 DataChannel 都已建好
-      watchSendRaw({ t: 'now', channel: state.current.name, url: state.current.url });
+      watchSendRaw({ t: 'now', channel: state.current.name, url: state.current.url }).catch(e => toast('同步频道失败：' + e.message));
     }
     else if (m.t === 'bye' && !WATCH.isHost) {
       // 房主离开=房间失去意义（没人切台同步了），成员自动退出。
       // LiveKit 的 disconnected 只在自己连接断时触发，远端离开不会——必须自己广播
       watchReset('房主已离开，已自动退出房间');
     }
+    else if (m.t === 'share-change' && WATCH.shareControl) {
+      // 数据消息不是权威状态；忽略载荷并向房间服务重新查询。
+      WATCH.shareControl.notify().catch(() => {});
+    }
   });
   room.on('participantConnected', () => {
     watchRenderMembers();
     // 新成员进房：房主把「在看什么 + 哪条线路」发过去，成员端按自动跟随开关决定直接播还是仅提示
     if (WATCH.isHost && state.current) {
-      watchSendRaw({ t: 'now', channel: state.current.name, url: state.current.url });
+      watchSendRaw({ t: 'now', channel: state.current.name, url: state.current.url }).catch(e => toast('同步频道失败：' + e.message));
     }
   });
   room.on('participantDisconnected', () => watchRenderMembers());
@@ -685,10 +910,9 @@ async function watchConnect(info) {
   // 信令地址按环境分流：App/本地用服务器下发的 ws:// 直连（不绕 nginx），
   // https 网页版强制走 wss 反代（mixed content 不允许 http/ws 混合）
   let wsUrl = info.wsUrl;
-  if (location.protocol === 'https:' && wsUrl.indexOf('ws://') === 0) {
+  if (location.protocol === 'https:' && !(window.KAITAI_WATCH_SERVICE && window.KAITAI_WATCH_SERVICE.enabled) && wsUrl.indexOf('ws://') === 0) {
     wsUrl = wsUrl.replace(/^ws:\/\/[^/]+/, 'wss://watch.wusi321.top/lk');
   }
-  await room.connect(wsUrl, info.token);
   // 音频播放状态监听：浏览器/WKWebView 可能拦截远端音轨的自动播放（有声 autoplay），
   // 表现为「mic 都开着但听不到对方」。被拦截时给可操作提示，点击面板任意处即恢复。
   room.on('audioPlaybackStatusChanged', () => {
@@ -703,6 +927,7 @@ async function watchConnect(info) {
   room.on('trackSubscribed', (track, pub, participant) => {
     if (track.kind === 'audio') track.attach();
     else {
+      if (WATCH.shareControl && track.source === 'screen_share') return;
       watchAddTile(track, participant, false);   // 远端摄像头/屏幕共享 → 小窗
       // 收到屏幕共享：自动切到共享画面（原型第 6 屏「共享优先」）——
       // 放大主屏 + 暂停本机节目 + 6 秒可撤回；手动收起大窗 = 撤销
@@ -739,16 +964,38 @@ async function watchConnect(info) {
   room.on('localTrackUnpublished', (pub) => {
     if (pub.track && pub.track.kind !== 'audio') watchRemoveTile(pub.track.sid);
   });
+  // 初始化界面和全部轨道监听后再连接，避免连接期间订阅事件丢失或小窗被清空。
+  watchSetRoomUI(false);
+  WATCH.connecting = true;
+  try {
+    await room.connect(wsUrl, info.token);
+  } catch (e) {
+    try { room.disconnect(); } catch (_) {}
+    if (WATCH.room === room) WATCH.room = null;
+    if (!WATCH.delegated) watchSetRoomUI(false);
+    else watchSyncBar();
+    throw e;
+  } finally {
+    WATCH.connecting = false;
+  }
   WATCH.joined = true;
   WATCH.isHost = !!info.isHost;
+  clearInterval(watchPositionTimer);
+  watchPositionTimer = setInterval(watchBroadcastPosition, 2000);
   // 成员进房握手：主动 hello，房主应答 now（当前频道+线路）——解决盲推时
   // DataChannel 未建好导致进房提示/自动开播偶发丢失的问题
-  if (!WATCH.isHost) watchSendRaw({ t: 'hello' });
+  if (!WATCH.isHost) watchSendRaw({ t: 'hello' }).catch(e => toast('请求房主频道失败：' + e.message));
   WATCH.code = info.code;
   WATCH.identity = room.localParticipant.identity;
   WATCH._key = info.key || '';   // 邀请链接的密钥（撤销后由房主重取）
+  WATCH._hostKey = info.hostKey || '';
+  watchRefreshInvite();
   WATCH._token = info.token || ''; WATCH._ws = info.wsUrl || '';   // 会议窗口接管时复用
+  WATCH._session = info.sessionCredential && info.memberId ? {
+    sessionCredential: info.sessionCredential, memberId: info.memberId, sessionId: info.sessionId
+  } : null;
   WATCH.mode = info.mode || WATCH.mode || 'follow';               // 服务端权威模式
+  watchSetupShareControl(info, room);
   watchUpdateModeSub();
   $('watchCodeBig').textContent = WATCH.code;
   const rotBtn = $('watchRotate');
@@ -759,15 +1006,15 @@ async function watchConnect(info) {
     : '已加入房间，会跟随房主切台', false);
   if (WATCH.e2eeOn) watchChatLine('系统', '🔒 端到端加密已开启：服务器只转密文', false);
   watchRenderMembers();
-  watchSetRoomUI(true);
-  toast(WATCH.isHost ? '房间已创建：' + WATCH.code : '已加入房间：' + WATCH.code);
+  watchSetRoomUI(true, false);
+  toast(WATCH.isHost ? '房间已创建：' + WATCH.code + '，点击邀请好友复制链接' : '已加入房间：' + WATCH.code);
 }
 
 function openWatchDrawer() {
   try {
     $('watchScrim').hidden = false;
     mpvCall('overlay', { hidden: true });   // 收 mpv 画面层，否则盖住抽屉（与其他抽屉同款处理）
-    if (!WATCH.joined && !WATCH.delegated) watchSetRoomUI(false);
+    if (!WATCH.joined && !WATCH.connecting && !WATCH.delegated) watchSetRoomUI(false);
   } catch (e) { toast('一起看面板打开失败：' + e.message); }
 }
 
@@ -779,6 +1026,9 @@ async function watchCreateOrJoin(path) {
   hint.textContent = '';
   try {
     const body = { name: nick };
+    if (window.KAITAI_WATCH_SERVICE && window.KAITAI_WATCH_SERVICE.enabled) {
+      body.password = $(path === '/create' ? 'watchCreatePassword' : 'watchPassword').value;
+    }
     if (path === '/create') {
       // E2EE 暂缓上线（vendored SDK 无配套 e2ee worker，勾选已下线）；密钥仍用于链接校验/撤销
       body.e2ee = false;
@@ -791,6 +1041,9 @@ async function watchCreateOrJoin(path) {
       // 邀请链接携带的密钥：校验+加密用；手输房间码没有它也能进（兼容兜底）
       const u = new URLSearchParams(location.search);
       body.key = u.get('key') || '';
+      if (window.KAITAI_WATCH_SERVICE && window.KAITAI_WATCH_SERVICE.enabled && !body.key && !body.password) {
+        throw new Error('手动输入房间码需要房间密码；若房主未设置密码，请使用房主的邀请链接加入');
+      }
     }
     const info = await watchApi('/api' + path, body);
     info.e2ee = !!body.e2ee;
@@ -798,7 +1051,7 @@ async function watchCreateOrJoin(path) {
     closeDrawer('watchScrim');   // 连上就收抽屉，专心看片
     if (path === '/create' && WATCH.mode === 'share') {
       // 共享模式（原型屏4）：独立会议窗口接管；无原生桥（网页版）退回应用内共享
-      if (nativeBridge && await watchDelegateToMeeting()) return;
+      if (!WATCH.shareControl && nativeBridge && await watchDelegateToMeeting()) return;
       toast('房间已建好：点底部通话条的「🖥 共享」把画面推给朋友');
     }
   } catch (e) {
@@ -840,18 +1093,22 @@ async function watchToggleMic() {
   }
 }
 
+let watchCameraBusy = false;
 async function watchToggleCam() {
   const room = WATCH.room;
-  if (!room || !WATCH.joined) return;
+  if (!room || !WATCH.joined || watchCameraBusy) return;
+  watchCameraBusy = true;
   try {
     await room.localParticipant.setCameraEnabled(!WATCH.camOn);
     WATCH.camOn = !WATCH.camOn;
     const b = $('watchCam');
     if (b) { b.textContent = WATCH.camOn ? '关摄像头' : '开摄像头'; b.classList.toggle('on', WATCH.camOn); }
     watchSyncBar();
-    toast(WATCH.camOn ? '摄像头已开（画面在节目右上角小窗，可拖拽）' : '摄像头已关');
+    toast(WATCH.camOn ? (nativeBridge ? '摄像头已开（画面在节目右上角小窗，可拖拽）' : '摄像头已开（画面在播放区底部）') : '摄像头已关');
   } catch (e) {
     toast('摄像头开关失败：' + e.message);
+  } finally {
+    watchCameraBusy = false;
   }
 }
 
@@ -876,93 +1133,192 @@ function watchUpdateShareButtons() {
     b.classList.toggle('on', active);
     b.disabled = WATCH.screenOn && !active;
     // 最小权限（改动项 7）：共享入口仅房主可见
-    b.hidden = !WATCH.isHost;
+    b.hidden = false;
+    b.disabled = b.disabled || !WATCH.shareControl || WATCH.sharePending;
   }
   watchSyncBar();
 }
-/* 发布采集到的屏幕视频轨（三种入口共用），并处理「系统停止共享」的 ended 事件 */
-async function watchPublishShare(mediaTrack, kind) {
-  const track = new LivekitClient.LocalVideoTrack(mediaTrack, undefined, false);
-  track.source = 'screen_share';
-  await WATCH.room.localParticipant.publishTrack(track);
-  WATCH.screenTrack = track;
-  mediaTrack.addEventListener('ended', () => { watchStopShare().catch(() => {}); });
-  WATCH.screenOn = true;
-  WATCH.shareKind = kind;
-  watchUpdateShareButtons();
-  toast('屏幕共享已开启（对方打开面板即可看到）');
+/* Share Room 使用服务端租约；选择器必须在点击事件中先于任何异步请求打开。 */
+let watchSharedDisplayObserver = null, watchSharedProgramPaused = false, watchSharedSuppressed = false;
+let watchSuppressedGeneration = null;
+function watchUpdateSharedDisplay() {
+  const box = $('watchSharedDisplay');
+  if (!box) return;
+  const hasVideo = !!box.querySelector('video');
+  if (!hasVideo) {
+    if (watchUndoBox) { watchUndoBox.remove(); watchUndoBox = null; clearTimeout(watchUndoTimer); }
+  }
+  const visible = hasVideo && !watchSharedSuppressed;
+  const wasVisible = !box.hidden;
+  box.hidden = !visible;
+  const control = WATCH.shareControl;
+  const state = control && control.authority;
+  const canWatch = state && state.status === 'ACTIVE' && state.owner_member_id !== WATCH.shareMemberId;
+  const back = $('watchBarReturnFollow');
+  if (back) back.hidden = !visible;
+  const show = $('watchBarShowShare');
+  if (show) { show.hidden = !(canWatch && watchSharedSuppressed); show.disabled = !!(control && control.stopping); }
+  if (visible && !wasVisible) {
+    watchSharedProgramPaused = watchProgramSetPaused(true);
+    mpvCall('overlay', { hidden: true });
+    watchUndoToast('成员开始共享，已为你切换', watchReturnToFollow);
+  }
+  if (!visible && wasVisible && watchSharedProgramPaused) {
+    watchSharedProgramPaused = !watchProgramSetPaused(false);
+  }
+  if (!visible && wasVisible) {
+    const drawerOpen = Array.from(document.querySelectorAll('.settings-scrim')).some(el => !el.hidden);
+    mpvCall('overlay', { hidden: drawerOpen || mpvPaused });
+  }
+}
+async function watchReturnToFollow() {
+  const control = WATCH.shareControl;
+  if (!control || !control.authority || control.authority.status !== 'ACTIVE' || control.role !== 'viewer') return;
+  watchSharedSuppressed = true;
+  watchSuppressedGeneration = control.authority.generation;
+  watchUpdateSharedDisplay();
+  try { await control.stop(); }
+  catch (error) { toast('退出共享画面失败：' + error.message); }
+  finally {
+    if (WATCH.shareControl === control) { control.startMonitoring(); watchUpdateSharedDisplay(); }
+  }
+}
+async function watchShareFetch(url, options) {
+  let response;
+  for (let attempt = 0; attempt < 5; attempt++) {
+    response = await fetch(url, options);
+    if (!url.endsWith('/api/share/confirm') || response.status !== 409) return response;
+    const body = await response.clone().json().catch(() => ({}));
+    if (body.error !== '共享轨道尚未得到服务端确认') return response;
+    if (attempt < 4) await new Promise(resolve => setTimeout(resolve, 250));
+  }
+  return response;
+}
+function watchEnsureShareViewer(control) {
+  if (WATCH.shareControl !== control || WATCH.shareViewPending || control.starting || control.stopping) return;
+  const shareState = control.authority;
+  if (!shareState || shareState.status !== 'ACTIVE' || shareState.owner_member_id === WATCH.shareMemberId) return;
+  if (watchSharedSuppressed && watchSuppressedGeneration === shareState.generation) return;
+  if (control.role === 'viewer' && control.room && control.roomLease &&
+      control.roomLease.generation === shareState.generation && control.roomLease.version === shareState.version &&
+      control.roomLease.share_room_id === shareState.share_room_id && control.verifiedRoom === control.room) return;
+  const requestedGeneration = shareState.generation;
+  const pending = Promise.resolve().then(() => control.view());
+  WATCH.shareViewPending = pending;
+  pending.catch(e => { if (e.code !== 'CANCELLED' && e.code !== 'STALE') toast('观看共享失败：' + e.message); })
+    .finally(() => {
+      if (WATCH.shareViewPending !== pending) return;
+      WATCH.shareViewPending = null;
+      if (WATCH.shareControl === control && control.authority && control.authority.generation !== requestedGeneration)
+        watchEnsureShareViewer(control);
+    });
+}
+function watchSetupShareControl(info, mainRoom) {
+  if (!info.sessionCredential || !info.memberId || !window.KaiTaiShareControl) {
+    WATCH.shareControl = null;
+    WATCH.shareMemberId = '';
+    return;
+  }
+  const box = $('watchSharedDisplay');
+  if (box && !watchSharedDisplayObserver) {
+    watchSharedDisplayObserver = new MutationObserver(watchUpdateSharedDisplay);
+    watchSharedDisplayObserver.observe(box, { childList: true });
+    box.addEventListener('click', event => event.stopPropagation());
+  }
+  WATCH.shareMemberId = info.memberId;
+  const control = new window.KaiTaiShareControl.ShareController({
+    code: info.code, sessionCredential: info.sessionCredential, memberId: info.memberId,
+    mainRoom, sdk: LivekitClient, apiBase: WATCH.api, container: box, fetch: watchShareFetch,
+    onState: shareState => {
+      if (WATCH.shareControl !== control) return;
+      if (shareState.status !== 'ACTIVE' || shareState.generation !== watchSuppressedGeneration) {
+        watchSharedSuppressed = false;
+        watchSuppressedGeneration = null;
+      }
+      if (shareState.status === 'IDLE') control.startMonitoring();
+      if (WATCH.screenOn && (shareState.status !== 'ACTIVE' || shareState.owner_member_id !== WATCH.shareMemberId)) {
+        WATCH.screenOn = false;
+        WATCH.shareKind = '';
+        watchUpdateShareButtons();
+      }
+      watchUpdateSharedDisplay();
+      watchEnsureShareViewer(control);
+    },
+    onError: error => {
+      if (WATCH.shareControl !== control) return;
+      control.startMonitoring();
+      WATCH.screenOn = false;
+      WATCH.shareKind = '';
+      watchUpdateShareButtons();
+      if (error && error.code !== 'CANCELLED' && error.code !== 'STALE') toast('共享连接异常：' + error.message);
+    },
+  });
+  WATCH.shareControl = control;
+  control.startMonitoring();
+  control.refresh().catch(() => {});
+}
+async function watchNotifyShare() {
+  if (!WATCH.room || !WATCH.joined) return;
+  try { await watchSendRaw({ t: 'share-change' }); }
+  catch (error) { toast('共享状态通知失败：' + error.message); }
 }
 async function watchStopShare() {
-  const t = WATCH.screenTrack;
+  const control = WATCH.shareControl;
   WATCH.screenOn = false;
   WATCH.shareKind = '';
   WATCH.screenTrack = null;
-  if (WATCH.shareEl) {   // 「本应用」的隐藏播放元素停掉，避免后台继续解码耗电
-    WATCH.shareEl.pause();
-    WATCH.shareEl.removeAttribute('src');
-    WATCH.shareEl = null;
-  }
   watchUpdateShareButtons();
-  if (t && WATCH.room) {
-    try { await WATCH.room.localParticipant.unpublishTrack(t, true); } catch (e) {}
-    try { t.stop(); } catch (e) {}
+  if (!control) return;
+  try { await control.stop(); }
+  finally {
+    if (WATCH.shareControl === control && WATCH.joined) {
+      control.startMonitoring();
+      control.refresh().catch(() => {});
+    }
+    await watchNotifyShare();
   }
-}
-/* 「本应用」免选择器共享：隐藏 <video> 放当前频道，captureStream 抓画面。
-   限制：依赖浏览器解码能力（WebKit 原生支持 m3u8/H.264；HEVC、裸 .ts、
-   Chrome 上的 HLS 都解不了），失败返回 false 让调用方回退到窗口选择器。 */
-async function watchShareAppCapture() {
-  const url = state.current && state.current.url;
-  if (!url) { toast('还没在播放频道：先播一个台，再共享本应用画面'); return false; }
-  const v = document.createElement('video');
-  v.muted = true; v.playsInline = true;
-  if (!v.captureStream) return false;
-  v.src = url;
-  const ok = await new Promise((resolve) => {
-    let done = false;
-    const finish = (yes) => { if (!done) { done = true; resolve(yes); } };
-    const timer = setTimeout(() => finish(false), 6000);
-    v.addEventListener('loadeddata', () => { clearTimeout(timer); finish(v.videoWidth > 0); });
-    v.addEventListener('error', () => { clearTimeout(timer); finish(false); });
-    v.play().then(() => {
-      setTimeout(() => { if (v.videoWidth > 0) { clearTimeout(timer); finish(true); } }, 1500);
-    }).catch(() => { clearTimeout(timer); finish(false); });
-  });
-  if (!ok) { v.removeAttribute('src'); return false; }
-  const stream = v.captureStream();
-  const mst = stream.getVideoTracks()[0];
-  if (!mst) { v.removeAttribute('src'); return false; }
-  WATCH.shareEl = v;
-  await watchPublishShare(mst, 'app');
-  return true;
 }
 async function watchShare(kind) {
-  const room = WATCH.room;
-  if (!room || !WATCH.joined) return;
-  if (WATCH.screenOn) {   // 共享中点任意一个共享按钮 = 停止
-    await watchStopShare();
-    toast('屏幕共享已停止');
+  const control = WATCH.shareControl;
+  const mainRoom = WATCH.room;
+  if (!mainRoom || !WATCH.joined) return;
+  if (WATCH.screenOn) {
+    try { await watchStopShare(); toast('屏幕共享已停止'); }
+    catch (e) { toast('停止共享失败：' + e.message); }
     return;
   }
+  if (!control) { toast('当前房间服务不支持共享'); return; }
+  if (WATCH.sharePending) { toast('共享操作正在进行'); return; }
   if (!navigator.mediaDevices || !navigator.mediaDevices.getDisplayMedia) {
     toast('当前环境不支持屏幕共享（请用系统浏览器打开页面再试）');
     return;
   }
+  WATCH.sharePending = true;
+  watchUpdateShareButtons();
+  let stream;
   try {
-    if (kind === 'app') {
-      const ok = await watchShareAppCapture();
-      if (ok) return;
-      toast('电视画面无法直接捕获，请在弹出的选择器里选开台直播的窗口');
-    }
-    const stream = await navigator.mediaDevices.getDisplayMedia({
-      video: { displaySurface: kind === 'desk' ? 'monitor' : 'window' },
-      audio: false,
+    // 此调用必须在点击事件中同步发起；不能在此之前等待网络或其他 Promise。
+    const selecting = navigator.mediaDevices.getDisplayMedia({
+      video: kind === 'desk' ? { displaySurface: 'monitor' } : true, audio: false,
     });
-    const mst = stream.getVideoTracks()[0];
-    if (!mst) throw new Error('没有拿到视频轨');
-    await watchPublishShare(mst, kind);
+    stream = await selecting;
+    const video = stream.getVideoTracks()[0];
+    if (!video || video.readyState !== 'live') throw new Error('没有可用的共享视频轨');
+    if (!WATCH.joined || WATCH.room !== mainRoom || WATCH.shareControl !== control) throw new Error('房间已离开');
+    control.capture = async () => stream;
+    await control.startShare();
+    if (!WATCH.joined || WATCH.room !== mainRoom || WATCH.shareControl !== control) throw new Error('房间已离开');
+    WATCH.screenOn = true;
+    WATCH.shareKind = kind;
+    watchUpdateShareButtons();
+    await watchNotifyShare();
+    toast('屏幕共享已开启');
   } catch (e) {
-    toast('屏幕共享未开启：' + e.message);
+    if (stream) stream.getTracks().forEach(track => track.stop());
+    if (e.name !== 'NotAllowedError') toast('屏幕共享未开启：' + e.message);
+  } finally {
+    WATCH.sharePending = false;
+    watchUpdateShareButtons();
   }
 }
 
@@ -1028,20 +1384,84 @@ async function watchTestCam() {
   }
 }
 
-function watchCopyInvite() {
+function watchInviteUrl() {
+  if (!WATCH.code) return '';
+  const config = window.KAITAI_WATCH_SERVICE || {};
+  if (config.enabled && !WATCH._key) return '';
+  const base = config.enabled ? config.inviteBase : 'https://watch.wusi321.top/';
+  try {
+    if (!base) return '';
+    const url = new URL(base, location.href);
+    if (url.protocol !== 'http:' && url.protocol !== 'https:') return '';
+    url.searchParams.set('watch', WATCH.code);
+    if (WATCH._key) url.searchParams.set('key', WATCH._key);
+    else url.searchParams.delete('key');
+    return url.toString();
+  } catch (_) { return ''; }
+}
+
+function watchRefreshInvite() {
+  const input = $('watchInviteValue');
+  if (!input) return;
+  const url = watchInviteUrl();
+  input.value = url;
+  const button = $('watchInviteCopy');
+  if (button) button.disabled = !url;
+  const help = $('watchInviteHelp');
+  if (!help) return;
+  if (!url) help.textContent = WATCH.code ? '当前没有可用的邀请链接，请向房主索取。' : '';
+  else {
+    const host = new URL(url).hostname;
+    help.textContent = ['localhost', '127.0.0.1', '[::1]', '::1'].includes(host)
+      ? '本机测试链接仅在这台电脑上有效，不能发送给其他设备。'
+      : '复制链接后发送给好友。';
+  }
+}
+
+async function watchCopyInvite() {
+  watchRefreshInvite();
+  const url = watchInviteUrl();
+  if (!url) { toast('当前没有可用的邀请链接，请向房主索取'); return; }
+  try {
+    await navigator.clipboard.writeText(url);
+    toast('邀请链接已复制');
+  } catch (e) {
+    const input = $('watchInviteValue');
+    if (input && !$('watchScrim').hidden) {
+      input.focus(); input.select();
+      toast('复制失败：' + ((e && e.message) || '剪贴板不可用') + '，请手动复制已选中的链接');
+    } else {
+      toast('复制失败：' + ((e && e.message) || '剪贴板不可用') + '，请打开面板手动复制链接');
+    }
+  }
+}
+
+async function watchCopyCode() {
   if (!WATCH.code) return;
-  // 邀请链接带密钥：打开免输入直接进房；key 也是链接可撤销的抓手
-  const key = WATCH._key || '';
-  const url = 'https://watch.wusi321.top/?watch=' + WATCH.code + (key ? '&key=' + key : '');
-  navigator.clipboard.writeText('【开台直播·一起看】房间码：' + WATCH.code
-    + '\n网页直达（点开即进）：' + url
-    + '\n（或用 App「一起看」输房间码加入）');
-  toast('邀请已复制');
+  try {
+    await navigator.clipboard.writeText(WATCH.code);
+    toast('房间号已复制');
+  } catch (e) {
+    toast('复制房间号失败：' + ((e && e.message) || '剪贴板不可用') + '，请手动复制');
+  }
 }
 
 function setupWatch() {
   try {
+    if (nativeBridge && window.KAITAI_WATCH_SERVICE && window.KAITAI_WATCH_SERVICE.enabled && !$('watchBarMeeting')) {
+      const button = document.createElement('button');
+      button.id = 'watchBarMeeting'; button.className = 'wb-btn'; button.textContent = '会议窗口';
+      button.addEventListener('click', () => {
+        if (WATCH.delegated) nativeBridge.postMessage({action:'watch-win', op:'focus-meeting'}).catch(e => toast('打开会议窗口失败：' + e.message));
+        else if (WATCH.joined) watchDelegateToMeeting();
+      });
+      $('watchBar').insertBefore(button, $('watchBarPanel'));
+    }
     $('watchBtn').addEventListener('click', openWatchDrawer);
+    $('watchStart').addEventListener('click', openWatchDrawer);
+    $('watchPasswordRow').hidden = !(window.KAITAI_WATCH_SERVICE && window.KAITAI_WATCH_SERVICE.enabled);
+    $('watchJoinPasswordRow').hidden = !(window.KAITAI_WATCH_SERVICE && window.KAITAI_WATCH_SERVICE.enabled);
+    $('watchPasswordHelp').hidden = !(window.KAITAI_WATCH_SERVICE && window.KAITAI_WATCH_SERVICE.enabled);
     $('watchClose').addEventListener('click', () => closeDrawer('watchScrim'));
     $('watchCreate').addEventListener('click', () => watchCreateOrJoin('/create'));
     $('watchJoin').addEventListener('click', () => watchCreateOrJoin('/join'));
@@ -1062,13 +1482,16 @@ function setupWatch() {
     if (goBtn) goBtn.addEventListener('click', watchGoFollow);
     const autoBtn = $('watchFollowAuto');
     if (autoBtn) autoBtn.addEventListener('click', watchToggleAutoFollow);
-    $('watchLeave').addEventListener('click', () => {
+    $('watchLeave').addEventListener('click', async () => {
       if (WATCH.delegated && nativeBridge) {
         nativeBridge.postMessage({ action: 'watch-win', op: 'close' });   // 连会议窗口一起关
         watchReset('已离开房间');
         return;
       }
-      if (WATCH.isHost) watchSendRaw({ t: 'bye' });   // 房主离开 → 通知全员自动退出
+      if (WATCH.isHost) {
+        try { await watchSendRaw({ t: 'bye' }); }
+        catch (e) { toast('离房通知发送失败：' + e.message); }
+      }
       watchReset('已离开房间');
     });
     // 模式卡片（原型第 2 屏）：默认跟随，点选切换
@@ -1089,19 +1512,25 @@ function setupWatch() {
       if (!WATCH.code || !WATCH.isHost) return;
       if (WATCH.delegated) { toast('会议窗口接管中，回到应用内后再撤销链接'); return; }
       try {
-        await watchApi('/api/rotate', { code: WATCH.code });
-        WATCH._key = '';
+        const result = await watchApi('/api/rotate', { code: WATCH.code, hostKey: WATCH._hostKey });
+        WATCH._key = result.key || '';
+        watchRefreshInvite();
         toast('旧邀请链接已撤销，再复制一次邀请拿新链接');
         watchChatLine('系统', '邀请链接已撤销，旧链接失效', false);
       } catch (e) { toast('撤销失败：' + e.message); }
     });
-    const send = () => {
+    let sendingChat = false;
+    const send = async () => {
       const inp = $('watchMsg');
       const text = (inp.value || '').trim();
-      if (!text || !WATCH.joined) return;
-      watchSendRaw({ t: 'chat', text });
-      watchChatLine(WATCH.identity, text, true);
-      inp.value = '';
+      if (!text || !WATCH.joined || sendingChat) return;
+      sendingChat = true;
+      try {
+        await watchSendRaw({ t: 'chat', text });
+        watchChatLine(WATCH.identity, text, true);
+        if (inp.value.trim() === text) inp.value = '';
+      } catch (e) { toast('消息发送失败：' + e.message); }
+      finally { sendingChat = false; }
     };
     $('watchSend').addEventListener('click', send);
     $('watchMsg').addEventListener('keydown', (e) => { if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); send(); } });
@@ -1111,21 +1540,36 @@ function setupWatch() {
     const barCam = $('watchBarCam');
     if (barCam) barCam.addEventListener('click', watchToggleCam);
     const barShare = $('watchBarShare');
-    if (barShare) barShare.addEventListener('click', async () => {
+    if (barShare) barShare.addEventListener('click', () => {
       if (WATCH.delegated) return;                       // 会议窗口接管中，共享在窗口里操作
-      if (WATCH.screenOn) { await watchStopShare(); return; }
-      // 房主点共享 = 升级/进入共享模式，弹独立会议窗口（原型屏4）；非房主或无桥退回旧逻辑
-      if (WATCH.isHost && nativeBridge) { await watchUpgradeToShare(); return; }
+      // 在点击事件内直接发起系统选择器；当前共享在独立 Share Room 中发布。
       watchShare('app');
     });
     const barLink = $('watchBarLink');
     if (barLink) barLink.addEventListener('click', watchCopyInvite);
+    const inviteCopy = $('watchInviteCopy');
+    if (inviteCopy) inviteCopy.addEventListener('click', watchCopyInvite);
+    const copyCode = $('watchCopyCode');
+    if (copyCode) copyCode.addEventListener('click', watchCopyCode);
+    const barShowShare = $('watchBarShowShare');
+    if (barShowShare) barShowShare.addEventListener('click', () => {
+      watchSharedSuppressed = false;
+      watchSuppressedGeneration = null;
+      watchUpdateSharedDisplay();
+      if (WATCH.shareControl) watchEnsureShareViewer(WATCH.shareControl);
+    });
+    const barReturn = $('watchBarReturnFollow');
+    if (barReturn) barReturn.addEventListener('click', watchReturnToFollow);
     const barPanel = $('watchBarPanel');
     if (barPanel) barPanel.addEventListener('click', openWatchDrawer);
     const barMem = $('watchBarMembers');
     if (barMem) barMem.addEventListener('click', openWatchDrawer);
     const barLeave = $('watchBarLeave');
     if (barLeave) barLeave.addEventListener('click', () => $('watchLeave').click());
+    const pauseButton = $('pause');
+    if (pauseButton) pauseButton.addEventListener('click', () => {
+      if ($('watchSharedDisplay') && !$('watchSharedDisplay').hidden) mpvCall('overlay', { hidden: true });
+    });
     // 用户拖音量时保持避让比例实时重算
     const volEl = $('vol');
     if (volEl) volEl.addEventListener('input', applyWatchDuck);

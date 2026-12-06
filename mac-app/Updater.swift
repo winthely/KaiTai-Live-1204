@@ -79,7 +79,7 @@ enum AppUpdate {
 
     /// 发布仓库；build.sh 会在 Info.plist 里写 GitHubRepo，这里读它，读不到用默认
     static var repo: String {
-        (Bundle.main.infoDictionary?["GitHubRepo"] as? String) ?? "XiaoluD/KaiTai-Live"
+        (Bundle.main.infoDictionary?["GitHubRepo"] as? String) ?? "winthely/KaiTai-Live-1204"
     }
 
     static var currentVersion: String {

@@ -1,0 +1,28 @@
+{
+  "version": 1,
+  "plans": {
+    "share-control-a1": [
+      { "id": "a1.setup", "required": true },
+      { "id": "a1.members", "required": true },
+      { "id": "a1.authentication", "required": true },
+      { "id": "a1.concurrent_claim", "required": true },
+      { "id": "a1.publisher_permission", "required": true },
+      { "id": "a1.publish_confirm", "required": true },
+      { "id": "a1.viewer_permission", "required": true },
+      { "id": "a1.token_expiry", "required": true },
+      { "id": "a1.stop_fail_closed", "required": true },
+      { "id": "a1.cleanup", "required": true }
+    ],
+    "watch-meeting-visual": [
+      { "id": "visual.setup", "required": true },
+      { "id": "visual.camera", "required": true },
+      { "id": "visual.share", "required": true },
+      { "id": "visual.grid", "required": true },
+      { "id": "visual.stop_share", "required": true },
+      { "id": "visual.remote_camera", "required": true },
+      { "id": "visual.filmstrip", "required": true },
+      { "id": "visual.remote_share", "required": true },
+      { "id": "visual.cleanup", "required": true }
+    ]
+  }
+}

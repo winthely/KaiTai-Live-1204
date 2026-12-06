@@ -8,10 +8,11 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 (async () => {
   const browser = await chromium.launch({
-    executablePath: '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome',
+    executablePath: process.env.CHROME_PATH || '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome',
     headless: true, args: ['--no-first-run'],
   });
   const page = await (await browser.newContext()).newPage();
+  await page.addInitScript(() => localStorage.setItem('kaitai-auth-ok', 'ok'));
   const errors = [];
   page.on('pageerror', (e) => errors.push(e.message.slice(0, 200)));
   await page.goto(BASE, { waitUntil: 'domcontentloaded' });
@@ -33,11 +34,10 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
   const fail = [];
   for (const [k, v] of Object.entries(checks)) {
-    const ok = k === 'chanCount' ? true : v === true;
+    const ok = k === 'chanCount' ? v > 0 : v === true;
     console.log(`${ok ? 'OK  ' : 'FAIL'} ${k}: ${JSON.stringify(v)}`);
     if (!ok) fail.push(k);
   }
-  if (checks.chanCount === 0) { console.log('WARN chanCount=0（源可能未加载，若本地起播正常可忽略）'); }
   console.log(`pageerror: ${errors.length}`);
   errors.slice(0, 5).forEach((e) => console.log('  ERR:', e));
   await browser.close();

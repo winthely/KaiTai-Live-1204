@@ -118,9 +118,14 @@ function startBrowserPlay(url) {
   // 这种情况下优先用原生，可播率远高于 MSE；Chrome 走 hls.js。
   const nativeHls =
     document.createElement('video').canPlayType('application/vnd.apple.mpegurl') !== '';
+  // During a trusted watch room, hls.js exposes segment programme timestamps.
+  // Retain native HLS as the fallback when MediaSource or hls.js is unavailable.
+  const syncHls = !!(window.KAITAI_WATCH_SERVICE && window.KAITAI_WATCH_SERVICE.enabled &&
+    typeof WATCH !== 'undefined' && WATCH.joined && window.MediaSource);
 
-  if (isHls && !nativeHls) {
+  if (isHls && (!nativeHls || syncHls)) {
     ensureHlsLib().then(() => {
+      if (!window.Hls || !window.Hls.isSupported()) { nativeFallback(url, 'HLS 播放器不支持此环境'); return; }
       const hls = new window.Hls({
         manifestLoadingMaxRetry: 1,
         levelLoadingMaxRetry: 1,

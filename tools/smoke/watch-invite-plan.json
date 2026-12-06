@@ -1,0 +1,10 @@
+[
+  {"id":"invite.setup","required":true},
+  {"id":"invite.visible_copy","required":true},
+  {"id":"invite.copy_code","required":true},
+  {"id":"invite.closed_copy_failure","required":true},
+  {"id":"invite.join","required":true},
+  {"id":"invite.manual_copy","required":true},
+  {"id":"invite.rotate","required":true},
+  {"id":"invite.cleanup","required":true}
+]

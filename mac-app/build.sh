@@ -195,7 +195,7 @@ cat > "$CONTENTS/Info.plist" <<PLIST
 	<key>NSApplicationDescription</key>
 	<string>网络电视直播客户端：libmpv 全格式播放（硬解）、AI 节目管家（对话式推荐与一键任务）、按节目单定时录制（字节级拷贝零转码）、预约播放（到点自动切台）、节目搜索。</string>
 	<key>GitHubRepo</key>
-	<string>XiaoluD/KaiTai-Live</string>
+	<string>winthely/KaiTai-Live-1204</string>
 	<key>LSMinimumSystemVersion</key>
 	<string>13.0</string>
 	<key>NSHighResolutionCapable</key>

@@ -5,9 +5,25 @@
 
 ## 0. 通用前置
 
+冒烟脚本需要本机可解析的 `playwright-core` 和系统 Chrome；也可用
+`PLAYWRIGHT_CORE_PATH` 指向该包，或用 `NODE_PATH` 指向包含该包的目录。
+推荐使用 Node 24 与 pnpm 11.25.0，运行 `pnpm install --frozen-lockfile`。
+`CHROME_PATH` 可指定 Chrome 可执行文件；默认使用 macOS 系统 Chrome。
+先启动测试网页；下面的隔离服务使用 39108 端口，避免干扰用户的 39107 房间。
+
+```bash
+python3 tools/watch_test_stack.py  # 需要 LIVEKIT_TEST_BIN，或本机已配置的 .runtime 二进制
+WATCH_TEST_BASE=http://127.0.0.1:39108 bash tools/smoke/run-all.sh --with-watch
+node tools/smoke/watch-authority.js http://127.0.0.1:39108
+```
+
+CI 在独立环境下载校验过哈希的 LiveKit 并使用内存房间数据；旧版线上协议不具备可信房主身份保证。屏幕共享环境不支持时报告跳过，设置 `WATCH_REQUIRE_SHARE=1` 可要求该项必须通过。
+隔离 LiveKit 日志默认追加至 `.runtime/diagnostics/livekit-test.log`，可用 `WATCH_TEST_LOG` 指定位置；日志可能包含参与者标识，应按本地调试资料处理。
+
 ```bash
 # JS 语法（改任何 web/*.js 后第一件事，1 秒）
-node --check web/app.js
+for f in web/js/*.js web/watch-config.js tools/smoke/*.js; do node --check "$f" || exit 1; done
+python3 tools/check_inline_scripts.py
 
 # 构建产物核对（构建后必做，防误装旧包）
 ./mac-app/build.sh && ls -la mac-app/build/
@@ -21,7 +37,9 @@ node --check web/app.js
 | web/*.js 任何改动 | `node --check` + 构建 + 无头 Chrome 冒烟（§2.1） | |
 | 顶栏 / 控制条 / header 布局 | §2.2 按钮可点性 | 确认 `sendHeaderControls` 仍覆盖新按钮 |
 | 频道列表 / EPG 渲染 | §2.1 + 人工看一眼列表渲染 | 大清单（5k+ 频道）滚动流畅性 |
-| 一起看 watch | §2.3 双端链路 9 断言 + §2.6 音频链路 3 断言 | 依赖 ECS LiveKit/watch-svc 存活（`curl http://101.132.78.110:7882/healthz`） |
+| 一起看 watch | §2.3 双端链路 + §2.6 音视频链路 | 默认使用上面的本机隔离测试栈；真实原生桥和设备另行验证 |
+| 一起看邀请链接 / 房间号复制 | `node tools/smoke/watch-invite.js` | 本机隔离服务和 Chrome；验证直接复制、房间号复制、加入及撤销 |
+| 一起看播放位置跟随 | `KAITAI_TEST_VIDEO=/path/to/video.mp4 KAITAI_TEST_HLS_DIR=/path/to/hls node tools/smoke/watch-position.js` | 需要至少 40 秒、可定位的 MP4，以及目录中的 `live.m3u8` 和本地 `segmentN.ts`；本机隔离服务和 Chrome；缺少任一素材为 BLOCKED；真实直播与原生联调另验 |
 | 央视频中继 / 播放失败处理 | §2.1 + §2.7 中继失败自愈 4 断言 | 原生侧重编译后手检一次真实频道 |
 | 抽屉（新增/改动） | §2.2 + 手检：打开时 mpv 画面层收起、关闭恢复 | 抽屉同构见 docs/ui-contract.md |
 | 快捷键 / 菜单 | `IPTV_MENU_ACT=1` 自检（§2.4） | 三步法缺一即静默失效（docs/architecture.md §3） |
@@ -49,10 +67,10 @@ node tools/smoke/buttons.js
 ### 2.3 一起看双端链路
 
 ```bash
-node tools/smoke/watch-pair.js
+node tools/smoke/watch-pair.js http://127.0.0.1:39108
 ```
 
-断言 9 项：建房（6位码）/ 加入成员互见 / B→A 聊天 / A→B 聊天 / 房主切台跟随 / 房主离开成员自动回大厅 / 进房自动开播（成员 hello 握手 → 房主应答当前频道+线路，成员自动跟上）/ 手动选线不被房主广播打回（同台多线路时）/ 关自动跟随只提示 + 「跟上」手动同步。需要外网可达 ECS。
+断言 9 项：建房（6位码）/ 加入成员互见 / B→A 聊天 / A→B 聊天 / 房主切台跟随 / 房主离开成员自动回大厅 / 进房自动开播（成员 hello 握手 → 房主应答当前频道+线路，成员自动跟上）/ 手动选线不被房主广播打回（同台多线路时）/ 关自动跟随只提示 + 「跟上」手动同步。运行时显式传入隔离网页地址：`node tools/smoke/watch-pair.js http://127.0.0.1:39108`。
 
 ### 2.4 菜单端到端自检（App 内，人工配合）
 ```bash
@@ -71,10 +89,10 @@ IPTV_MENU_ACT=1 /Applications/开台直播.app/Contents/MacOS/KaiTai
 ### 2.6 一起看音视频链路
 
 ```bash
-node tools/smoke/watch-audio.js
+node tools/smoke/watch-audio.js http://127.0.0.1:39108
 ```
 
-断言 6 项：A 开麦本地发布 / B 订阅到 A 音轨且 `attachedElements>0`（真实挂载出声通道）/ B 开麦 A 侧同理 / 开麦采集端启用回声消除（`mediaStreamTrack.getSettings().echoCancellation===true`，防对方电视声音从麦克风漏过来）/ 摄像头双向订阅且小窗渲染（`#watchStage .watch-tile`）/ 屏幕共享「桌面」入口（headless 用 `--auto-select-desktop-capture-source` 自动选源，不支持时跳过不判负；含停止共享后远端取消订阅、本地小窗回收）。双端 fake 设备（`--use-fake-device-for-media-stream`），无需真人操作。需要外网可达 ECS。
+检查音轨发布与订阅、回声消除、视频及屏幕共享；具体结果以脚本输出为准。运行时显式传入隔离网页地址：`node tools/smoke/watch-audio.js http://127.0.0.1:39108`。使用模拟媒体设备，不能替代真实设备验收；屏幕共享跳过时须单独报告，不能视为该功能通过。
 
 ### 2.7 央视频中继失败自愈
 
@@ -92,6 +110,12 @@ node tools/smoke/ysp-retry.js
 - **无头 Chrome 里 stageTop/REC 按钮 hidden**：REC_SUPPORT=false，recBtn 点击无反应是正常现象，别误判为回归
 - **双端测试房服务器残留**：watch-svc 有 cleanup 自动清理，测试房间码无需手工删
 - **网页端访问密码门**：演示/冒烟脚本先 `localStorage.setItem('kaitai-auth-ok','ok')` 再 reload 绕过（密码 8800，App 内免密）
+- **测试服务输出阻塞**：大量并发请求时，若临时 HTTP 服务的日志管道没人读取，脚本加载可能卡住并造成误报；将服务日志重定向或持续读取后再复测。
+- **视频轨绑定不等于画面可见**：小窗也要校验几何尺寸和每路视频帧；避免播放器全局 video 样式影响嵌套小窗。
+- **已有视频与连接竞态**：连接前注册轨道事件，房间 UI 初始化不能在订阅之后清空已创建的小窗；`watch-existing-track.js` 覆盖后加入场景。
+- **房主回接重试**：不得在连接成功之前清除会议窗口托管状态；旧 `watch-delegate.js` 依赖 URL 凭证入口，B3 后须迁移并重新验证，当前不能作为通过证据。
+- **B3 窗口与权限**：`watch-meeting-b3.js` 以模拟桥和媒体测试实际会议页面；不能代替实际原生桥、真实设备与屏幕选择器验收。旧会议测试的 URL 凭证入口已关闭，迁移之前不能把旧测试视为通过。
+- **本机 STUN 测试服务**：只监听回环不等于所有收到的 UDP 请求都来自回环；向非回环来源回复可能失败。隔离测试必须拒绝非回环来源、验证 STUN 进程在场景前后仍存活且能响应，并保留异常计数。修复前未验证服务存活的历史结果不可单独作为通过证据；这不证明正式网络上的所有 ICE 问题均已解决。
 - **中继重复响应头（2026-12-02 已修）**：YspRelay 的 `.ts`/`.m3u8` 曾自带 Content-Length/Cache-Control，与 main.swift respond 统一拼装层重复——curl 能忍但 Node 等严格客户端直接 `Parse Error` 断开。已改为只在响应体构造层写 Content-Type，长度与缓存头一律由拼装层出
 - **无头截图黑画面**：Chrome CDP 截图不含视频合成层，且 4K 台多为 HEVC 无法解码（videoWidth=0）；要真实画面用 H.264 台（如湖南卫视 /ysp 中继线）+ canvas drawImage 抓帧
 - **连麦无声根因（2026-12-02 已修）**：LiveKit SDK 订阅远端音轨后**不会自动挂载** `<audio>` 元素（`attachedElements` 为空），订阅成功≠能出声。必须监听 `trackSubscribed` 显式 `track.attach()`。验证音频链路看 `attachedElements.length`，别数 DOM 里的 `<audio>`——attach 的元素不进 DOM 也能出声。WKWebView 侧另需 `mediaTypesRequiringUserActionForPlayback = []` 放开有声 autoplay

@@ -3,7 +3,7 @@
 // 场景一（断言 1-6）：建房/加入/双向聊天/切台跟随/房主离开自动退出
 // 场景二（断言 7-10）：进房自动开播 / 手动选线不被房主广播打回 / 关自动跟随不打扰 / 手动跟上
 const { chromium } = require('./pw-launch.js');
-const CHROME = '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome';
+const CHROME = process.env.CHROME_PATH || '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome';
 const BASE = process.argv[2] || 'http://127.0.0.1:39107';
 const sleep = (ms) => new Promise(r => setTimeout(r, ms));
 
@@ -28,49 +28,63 @@ const sleep = (ms) => new Promise(r => setTimeout(r, ms));
     };
   });
   const R = {};
-  await A.goto(BASE, { waitUntil: 'domcontentloaded' });
-  await B.goto(BASE, { waitUntil: 'domcontentloaded' });
-  await sleep(1500);
+  for (const p of [A, B]) {
+    await p.goto(BASE, { waitUntil: 'domcontentloaded' });
+    await p.evaluate(() => localStorage.setItem('kaitai-auth-ok', 'ok'));
+    await p.reload({ waitUntil: 'domcontentloaded' });
+    await p.waitForFunction(() => document.querySelectorAll('.chan').length >= 3, null, { timeout: 15000 });
+    await p.evaluate(() => {
+      if (window.KAITAI_WATCH_SERVICE && window.KAITAI_WATCH_SERVICE.enabled) {
+        document.getElementById('watchPassword').value = 'test-room-password';
+        document.getElementById('watchCreatePassword').value = 'test-room-password';
+      }
+    });
+  }
 
   // 1) A 建房
   await A.evaluate(() => { document.getElementById('watchBtn').click(); document.getElementById('watchNick').value='房主A'; document.getElementById('watchCreate').click(); });
-  await A.waitForFunction(() => document.getElementById('watchRoom') && !document.getElementById('watchRoom').hidden, { timeout: 10000 }).catch(()=>{});
+  await A.waitForFunction(() => document.getElementById('watchRoom') && !document.getElementById('watchRoom').hidden, null, { timeout: 10000 }).catch(()=>{});
   const code = await A.evaluate(() => document.getElementById('watchCodeBig').textContent.trim());
-  R['1_建房'] = { code, A_members: (await dump(A)).members };
+  R['1_建房'] = { code, A_members: (await dump(A)).members, hint: (await dump(A)).hint };
   if (!/^[A-Z0-9]{6}$/.test(code)) { console.log(JSON.stringify(R)); throw new Error('建房失败'); }
 
   // 2) B 加入
   await B.evaluate((c) => { document.getElementById('watchBtn').click(); document.getElementById('watchNick').value='成员B'; document.getElementById('watchCode').value=c; document.getElementById('watchJoin').click(); }, code);
-  await B.waitForFunction(() => document.getElementById('watchRoom') && !document.getElementById('watchRoom').hidden, { timeout: 10000 }).catch(()=>{});
-  await sleep(800);
-  R['2_加入'] = { B_members: (await dump(B)).members, A_members_after_B: (await dump(A)).members };
+  await B.waitForFunction(() => document.getElementById('watchRoom') && !document.getElementById('watchRoom').hidden, null, { timeout: 10000 }).catch(()=>{});
+  await Promise.all([A, B].map(p => p.waitForFunction(() => WATCH.room && WATCH.room.remoteParticipants.size > 0, null, {timeout: 10000})));
+  const a2 = (await dump(A)).members, b2 = (await dump(B)).members;
+  R['2_加入'] = { B_members: b2, A_members_after_B: a2, 成功: a2.length === 2 && b2.length === 2 };
 
   // 3) B 发聊天 → A 应收到
   await B.evaluate(() => { document.getElementById('watchMsg').value='你好房主，我是B'; document.getElementById('watchSend').click(); });
   await sleep(700);
-  R['3_B聊天'] = { A_chat: (await dump(A)).chat, B_chat: (await dump(B)).chat };
+  const a3 = (await dump(A)).chat, b3 = (await dump(B)).chat;
+  R['3_B聊天'] = { A_chat: a3, B_chat: b3, 成功: a3.some(s => s.includes('你好房主，我是B')) };
 
   // 4) A 发聊天 → B 应收到
   await A.evaluate(() => { document.getElementById('watchMsg').value='收到B！'; document.getElementById('watchSend').click(); });
   await sleep(700);
-  R['4_A聊天'] = { B_chat: (await dump(B)).chat };
+  const b4 = (await dump(B)).chat;
+  R['4_A聊天'] = { B_chat: b4, 成功: b4.some(s => s.includes('收到B！')) };
 
   // 5) A 切台（点频道列表第一个频道）→ B 应跟随
   await A.evaluate(() => { const c = document.querySelector('.chan'); if (c) c.click(); });
   await sleep(2000);
   const dA = await dump(A), dB = await dump(B);
-  R['5_切台跟随'] = { A_now: dA.now, B_now: dB.now, B_hint: dB.hint, 跟随成功: dA.now === dB.now && dB.now !== '未播放' };
+  R['5_切台跟随'] = { A_now: dA.now, B_now: dB.now, B_hint: dB.hint, 成功: dA.now === dB.now && dB.now !== '未播放' };
 
   // 6) A 离开 → B 应回 lobby（断连重置）
   await A.evaluate(() => document.getElementById('watchLeave').click());
   await sleep(1000);
-  R['6_A离开'] = { A_lobbyBack: (await dump(A)).lobbyBack, B_lobbyBack: (await dump(B)).lobbyBack, B_code: (await dump(B)).code };
+  const a6 = await dump(A), b6 = await dump(B);
+  R['6_A离开'] = { A_lobbyBack: a6.lobbyBack, B_lobbyBack: b6.lobbyBack, B_code: b6.code,
+    成功: a6.lobbyBack && b6.lobbyBack };
 
   /* ===== 场景二：跟随可用性（进房自动开播 / 线路自选 / 自动跟随开关） ===== */
 
   // 7) A 重新建房并先开播频道②（B 此时还在看频道①，避开陈旧状态误判）→ B 加入应自动跟上开播
   await A.evaluate(() => { document.getElementById('watchBtn').click(); document.getElementById('watchCreate').click(); });
-  await A.waitForFunction(() => !document.getElementById('watchRoom').hidden, { timeout: 10000 }).catch(()=>{});
+  await A.waitForFunction(() => !document.getElementById('watchRoom').hidden, null, { timeout: 10000 }).catch(()=>{});
   const code2 = await A.evaluate(() => document.getElementById('watchCodeBig').textContent.trim());
   await A.evaluate(() => { const cs = document.querySelectorAll('.chan'); if (cs[1]) cs[1].click(); });
   await sleep(1500);

@@ -1,0 +1,114 @@
+[
+  {
+    "id": "a2.setup",
+    "required": true
+  },
+  {
+    "id": "a2.migration",
+    "required": true
+  },
+  {
+    "id": "a2.concurrent_claim",
+    "required": true
+  },
+  {
+    "id": "a2.reserved_timeout",
+    "required": true
+  },
+  {
+    "id": "a2.timeout_confirm_race",
+    "required": true
+  },
+  {
+    "id": "a2.cancel",
+    "required": true
+  },
+  {
+    "id": "a2.authorization_failure",
+    "required": true
+  },
+  {
+    "id": "a2.publish_failure",
+    "required": true
+  },
+  {
+    "id": "a2.participant_missing",
+    "required": true
+  },
+  {
+    "id": "a2.track_missing",
+    "required": true
+  },
+  {
+    "id": "a2.transient_missing",
+    "required": true
+  },
+  {
+    "id": "a2.source_mismatch",
+    "required": true
+  },
+  {
+    "id": "a2.livekit_unavailable",
+    "required": true
+  },
+  {
+    "id": "a2.releasing_idempotent",
+    "required": true
+  },
+  {
+    "id": "a2.delete_failure",
+    "required": true
+  },
+  {
+    "id": "a2.next_generation",
+    "required": true
+  },
+  {
+    "id": "a2.orphaned_room_cleanup",
+    "required": true
+  },
+  {
+    "id": "a2.restart_active",
+    "required": true
+  },
+  {
+    "id": "a2.restart_releasing",
+    "required": true
+  },
+  {
+    "id": "a2.downtime_expiry",
+    "required": true
+  },
+  {
+    "id": "a2.downtime_disconnect",
+    "required": true
+  },
+  {
+    "id": "a2.downtime_crash",
+    "required": true
+  },
+  {
+    "id": "a2.livekit_restart",
+    "required": true
+  },
+  {
+    "id": "a2.stale_generation",
+    "required": true
+  },
+  {
+    "id": "a2.old_token_replay",
+    "required": true
+  },
+  {
+    "id": "a2.old_room_cleanup",
+    "required": true
+  },
+  {
+    "id": "a2.publisher_crash",
+    "required": true
+  },
+  {
+    "id": "a2.cleanup",
+    "required": true
+  }
+]
